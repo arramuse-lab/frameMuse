@@ -3,12 +3,14 @@ import {
   BrowserWindow,
   DownloadItem,
   ipcMain,
+  screen,
   session,
   Session,
   shell,
   WebContents,
 } from 'electron';
 import path from 'node:path';
+import { FloatingAgentController } from './agentFloatingWindow';
 import { CursorAgentManager } from './cursorAgent';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
@@ -27,6 +29,7 @@ import type {
   ClearSiteDataPayload,
   CursorAgentConfigUpdate,
   CursorAgentRunRequest,
+  CursorAgentStateSnapshot,
   DesktopAppLaunchConfig,
   DesktopWindowAction,
   DownloadAction,
@@ -44,9 +47,15 @@ const configuredSessions = new Set<string>();
 const blockedCounts = new Map<string, number>();
 const activeDownloads = new Map<string, DownloadItem>();
 
+const floatingAgentController = new FloatingAgentController(() => mainWindow);
+
 function emitToMain<T>(channel: string, payload: T): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
+  }
+  if (channel === 'fm:agent-state') {
+    const status = (payload as unknown as CursorAgentStateSnapshot).status;
+    floatingAgentController.setRunning(status === 'running');
   }
 }
 
@@ -61,6 +70,10 @@ const cursorAgentManager = new CursorAgentManager({
   emitToMain,
   controller: desktopController,
   frameServer: desktopFrameServer,
+  beforeScreenCapture: () => floatingAgentController.beforeScreenCapture(),
+  afterScreenCapture: () => floatingAgentController.afterScreenCapture(),
+  beforeAction: () => floatingAgentController.beforeAgentInput(),
+  afterAction: () => floatingAgentController.afterAgentInput(),
 });
 const extensionsManager = new FrameMuseExtensionsManager({
   getMainWindow: () => mainWindow,
@@ -274,27 +287,39 @@ function attachWebContentsGuards(contents: WebContents, partition: string): void
 }
 
 function createMainWindow(): void {
-  const isMac = process.platform === 'darwin';
+  const display = screen.getPrimaryDisplay();
+  const wa = display.workArea;
+  const width = Math.min(420, Math.max(360, Math.round(wa.width * 0.28)));
+  const height = Math.min(760, Math.max(540, wa.height - 32));
 
   mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 880,
-    minWidth: 760,
-    minHeight: 540,
-    title: 'frameMuse',
-    backgroundColor: '#f4f5f7',
-    frame: isMac ? true : false,
-    titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
+    width,
+    height,
+    x: wa.x + wa.width - width - 16,
+    y: wa.y + 16,
+    minWidth: 340,
+    minHeight: 400,
+    title: 'Agen Kursor AI — frameMuse',
+    backgroundColor: '#ffffff',
+    frame: false,
+    resizable: true,
+    maximizable: false,
+    minimizable: true,
+    fullscreenable: false,
+    alwaysOnTop: true,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webviewTag: true,
+      webviewTag: false,
       spellcheck: true,
     },
   });
+
+  mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
   configurePartitionSession('persist:ws-default');
   extensionsManager.ensureCrxProtocol(mainWindow.webContents.session);
@@ -393,6 +418,7 @@ function createMainWindow(): void {
 
   mainWindow.on('closed', () => {
     void desktopFrameServer.undockAll();
+    floatingAgentController.dispose();
     mainWindow = null;
   });
 
@@ -734,6 +760,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  floatingAgentController.dispose();
   cursorAgentManager.dispose();
   desktopController.dispose();
   desktopFrameServer.stop();

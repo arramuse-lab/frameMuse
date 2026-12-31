@@ -170,6 +170,7 @@ public static class FrameMuseWin32 {
 
     public const uint INPUT_MOUSE = 0;
     public const uint INPUT_KEYBOARD = 1;
+    public const uint MOUSEEVENTF_MOVE = 0x0001;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
     public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -177,6 +178,7 @@ public static class FrameMuseWin32 {
     public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
     public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     public const uint MOUSEEVENTF_WHEEL = 0x0800;
+    public const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
 
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint KEYEVENTF_UNICODE = 0x0004;
@@ -324,7 +326,8 @@ public static class FrameMuseWin32 {
         int sx = r.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * w);
         int sy = r.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * h);
 
-        SetCursorPos(sx, sy);
+        MoveCursorVisible(sx, sy, action == "move" ? 10 : 14);
+        System.Threading.Thread.Sleep(25);
 
         var inputs = new List<INPUT>();
         Action<uint, uint> pushMouse = (flags, data) => {
@@ -362,8 +365,8 @@ public static class FrameMuseWin32 {
         if (inputs.Count > 0) {
             SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
         }
-        SetCursorPos(prevCursor.X, prevCursor.Y);
         if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd) && action != "down") {
+            SetCursorPos(prevCursor.X, prevCursor.Y);
             System.Threading.Thread.Sleep(40);
             FocusWindow(restoreHostHwnd);
         }
@@ -428,28 +431,30 @@ public static class FrameMuseWin32 {
         uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
         uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
 
-        SetCursorPos(sx1, sy1);
-        System.Threading.Thread.Sleep(12);
+        MoveCursorVisible(sx1, sy1, 12);
+        System.Threading.Thread.Sleep(20);
         var downArr = new INPUT[] {
             new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } }
         };
         SendInput(1, downArr, Marshal.SizeOf(typeof(INPUT)));
 
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
         for (int i = 1; i <= clampedSteps; i++) {
             double t = (double)i / clampedSteps;
             int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
             int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
-            SetCursorPos(cx, cy);
-            System.Threading.Thread.Sleep(10);
+            MoveCursorPointImmediate(cx, cy, sw, sh);
+            System.Threading.Thread.Sleep(12);
         }
 
         var upArr = new INPUT[] {
             new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } }
         };
         SendInput(1, upArr, Marshal.SizeOf(typeof(INPUT)));
-        SetCursorPos(prevCursor.X, prevCursor.Y);
 
         if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd)) {
+            SetCursorPos(prevCursor.X, prevCursor.Y);
             System.Threading.Thread.Sleep(40);
             FocusWindow(restoreHostHwnd);
         }
@@ -545,14 +550,58 @@ public static class FrameMuseWin32 {
         }
     }
 
+    private static void MoveCursorPointImmediate(int cx, int cy, int sw, int sh) {
+        int absX = Math.Max(0, Math.Min(65535, (int)Math.Round(cx * 65535.0 / Math.Max(1, sw - 1))));
+        int absY = Math.Max(0, Math.Min(65535, (int)Math.Round(cy * 65535.0 / Math.Max(1, sh - 1))));
+        var moveInp = new INPUT[] {
+            new INPUT {
+                type = INPUT_MOUSE,
+                U = new InputUnion {
+                    mi = new MOUSEINPUT {
+                        dx = absX,
+                        dy = absY,
+                        dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+                    }
+                }
+            }
+        };
+        SendInput(1, moveInp, Marshal.SizeOf(typeof(INPUT)));
+        SetCursorPos(cx, cy);
+    }
+
+    public static void MoveCursorVisible(int targetX, int targetY, int steps) {
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        POINT start;
+        if (!GetCursorPos(out start)) {
+            start = new POINT { X = targetX, Y = targetY };
+        }
+        int totalSteps = Math.Max(1, Math.Min(24, steps));
+        double dxTotal = targetX - start.X;
+        double dyTotal = targetY - start.Y;
+        if (Math.Abs(dxTotal) < 4 && Math.Abs(dyTotal) < 4) {
+            totalSteps = 1;
+        }
+        for (int i = 1; i <= totalSteps; i++) {
+            double p = (double)i / totalSteps;
+            double eased = 1.0 - Math.Pow(1.0 - p, 2.2);
+            int cx = start.X + (int)Math.Round(dxTotal * eased);
+            int cy = start.Y + (int)Math.Round(dyTotal * eased);
+            MoveCursorPointImmediate(cx, cy, sw, sh);
+            if (totalSteps > 1) {
+                System.Threading.Thread.Sleep(11);
+            }
+        }
+    }
+
     public static void SendScreenMouse(string action, double normX, double normY, string button, int deltaY) {
         int sw = Math.Max(1, GetSystemMetrics(0));
         int sh = Math.Max(1, GetSystemMetrics(1));
         int sx = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * (sw - 1));
         int sy = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * (sh - 1));
 
-        SetCursorPos(sx, sy);
-        System.Threading.Thread.Sleep(15);
+        MoveCursorVisible(sx, sy, action == "move" ? 12 : 14);
+        System.Threading.Thread.Sleep(25);
 
         if (action == "move") return;
 
@@ -602,8 +651,8 @@ public static class FrameMuseWin32 {
         uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
         uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
 
-        SetCursorPos(sx1, sy1);
-        System.Threading.Thread.Sleep(15);
+        MoveCursorVisible(sx1, sy1, 12);
+        System.Threading.Thread.Sleep(20);
         var downArr = new INPUT[] {
             new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } }
         };
@@ -613,8 +662,8 @@ public static class FrameMuseWin32 {
             double t = (double)i / clampedSteps;
             int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
             int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
-            SetCursorPos(cx, cy);
-            System.Threading.Thread.Sleep(12);
+            MoveCursorPointImmediate(cx, cy, sw, sh);
+            System.Threading.Thread.Sleep(14);
         }
 
         var upArr = new INPUT[] {

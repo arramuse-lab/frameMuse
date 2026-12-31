@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
   Bot,
@@ -8,6 +8,7 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  Minus,
   Monitor,
   MousePointerClick,
   Play,
@@ -34,6 +35,7 @@ import {
   isElectronRuntime,
   launchCursorAgentRun,
   resetCursorAgentHistory,
+  runWindowControl,
   sendCursorAgentApproval,
   testCursorAgentProvider,
   updateCursorAgentConfig,
@@ -59,7 +61,12 @@ const QUICK_PROMPTS = [
   'Buka Microsoft Word dan buat dokumen kosong baru.',
 ];
 
-export function CursorAgentPanel() {
+interface CursorAgentPanelProps {
+  /** Rendered inside the always-on-top floating window instead of docked in the browser. */
+  floating?: boolean;
+}
+
+export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {}) {
   const tabs = useBrowserStore((s) => s.tabs);
   const activeTabId = useBrowserStore((s) => s.activeTabId);
   const agentState = useBrowserStore((s) => s.cursorAgentState);
@@ -69,8 +76,8 @@ export function CursorAgentPanel() {
 
   const isElectron = isElectronRuntime();
   const activeTab = useMemo(
-    () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
-    [tabs, activeTabId]
+    () => (floating ? undefined : tabs.find((t) => t.id === activeTabId) ?? tabs[0]),
+    [floating, tabs, activeTabId]
   );
 
   const [subTab, setSubTab] = useState<'run' | 'config'>('run');
@@ -301,10 +308,17 @@ export function CursorAgentPanel() {
   return (
     <aside
       aria-label="Panel Agen Kursor AI"
-      className="fm-enter z-30 flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-md)]"
+      className={
+        floating
+          ? 'flex h-full w-full flex-col overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)]'
+          : 'fm-enter z-30 flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-md)]'
+      }
     >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3">
+      {/* Header (drag handle when floating) */}
+      <div
+        className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3"
+        style={floating ? ({ WebkitAppRegion: 'drag' } as CSSProperties) : undefined}
+      >
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent)]">
             <Bot className="h-4 w-4" />
@@ -319,19 +333,44 @@ export function CursorAgentPanel() {
               </span>
             </div>
             <p className="truncate text-[11px] text-[var(--fg-muted)]">
-              Kontrol kursor &amp; aplikasi Windows via Gemini / ChatGPT
+              {floating
+                ? 'Melayang · 15% saat jalan · kursor terlihat'
+                : 'Kontrol kursor & aplikasi Windows via Gemini / ChatGPT'}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setActivePanel('none')}
-          aria-label="Tutup panel Agen Kursor AI"
-          className="fm-transition flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+        <div
+          className="flex shrink-0 items-center gap-1"
+          style={floating ? ({ WebkitAppRegion: 'no-drag' } as CSSProperties) : undefined}
         >
-          <X className="h-4 w-4" />
-        </button>
+          {floating ? (
+            <button
+              type="button"
+              onClick={() => void runWindowControl('minimize')}
+              aria-label="Perkecil jendela Agen Kursor AI"
+              title="Perkecil"
+              className="fm-transition flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              if (floating) {
+                void runWindowControl('close');
+              } else {
+                setActivePanel('none');
+              }
+            }}
+            aria-label="Tutup Agen Kursor AI"
+            title={floating ? 'Tutup aplikasi' : 'Tutup panel'}
+            className="fm-transition flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-red-500/10 hover:text-red-600"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Sub-navigation tabs */}
@@ -411,10 +450,14 @@ export function CursorAgentPanel() {
                   onChange={(e) => setTargetMode(e.target.value as CursorAgentTargetMode)}
                   className="min-w-0 flex-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
                 >
-                  <option value="auto">Otomatis (App / Tab Aktif / Buka App)</option>
+                  <option value="auto">
+                    {floating
+                      ? 'Otomatis (Layar Penuh / Jendela / Buka App)'
+                      : 'Otomatis (App / Tab Aktif / Buka App)'}
+                  </option>
                   <option value="screen">Layar Penuh Windows (Desktop &amp; Taskbar)</option>
                   <option value="window">Pilih Jendela Aplikasi Windows...</option>
-                  <option value="active-tab">Tab Web Aktif di frameMuse</option>
+                  {!floating ? <option value="active-tab">Tab Web Aktif di frameMuse</option> : null}
                 </select>
               </div>
 
@@ -946,9 +989,9 @@ export function CursorAgentPanel() {
                   id="agent-max-steps"
                   type="number"
                   min={1}
-                  max={40}
+                  max={500}
                   value={maxSteps}
-                  onChange={(e) => setMaxSteps(Number(e.target.value) || 15)}
+                  onChange={(e) => setMaxSteps(Math.max(1, Number(e.target.value) || 15))}
                   className="mt-1 w-full rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg-primary)]"
                 />
               </div>
@@ -959,11 +1002,14 @@ export function CursorAgentPanel() {
                 <input
                   id="agent-step-delay"
                   type="number"
-                  min={200}
+                  min={0}
                   max={4000}
-                  step={100}
+                  step={10}
                   value={stepDelayMs}
-                  onChange={(e) => setStepDelayMs(Number(e.target.value) || 750)}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    setStepDelayMs(Number.isFinite(parsed) && parsed >= 0 ? parsed : 0);
+                  }}
                   className="mt-1 w-full rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg-primary)]"
                 />
               </div>
@@ -979,15 +1025,24 @@ export function CursorAgentPanel() {
               <span>Minta konfirmasi manual sebelum setiap aksi klik/ketik dijalankan</span>
             </label>
 
-            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
-              <input
-                type="checkbox"
-                checked={keepHostVisible}
-                onChange={(e) => setKeepHostVisible(e.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
-              />
-              <span>Kembalikan jendela frameMuse ke depan setelah setiap klik</span>
-            </label>
+            {floating ? (
+              <p className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-[1.45] text-[var(--fg-secondary)]">
+                Mode melayang aktif: jendela selalu di atas, otomatis redup ke{' '}
+                <strong className="font-semibold text-[var(--fg-primary)]">opacity 15%</strong>{' '}
+                saat agen berjalan di latar belakang, kembali jelas saat mouse diarahkan ke panel,
+                dan kursor Windows bergerak halus &amp; terlihat.
+              </p>
+            ) : (
+              <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={keepHostVisible}
+                  onChange={(e) => setKeepHostVisible(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                />
+                <span>Kembalikan jendela frameMuse ke depan setelah setiap klik</span>
+              </label>
+            )}
           </section>
 
           {testFeedback ? (

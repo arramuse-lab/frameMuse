@@ -4,6 +4,7 @@ import {
   globalShortcut,
   nativeImage,
   safeStorage,
+  shell,
   webContents,
   WebContents,
 } from 'electron';
@@ -56,6 +57,12 @@ interface CursorAgentHost {
   emitToMain: <T>(channel: string, payload: T) => void;
   controller: DesktopController;
   frameServer: DesktopFrameServer;
+  /** Called right before a full-screen capture (e.g. hide floating overlays). */
+  beforeScreenCapture?: () => Promise<void> | void;
+  afterScreenCapture?: () => void;
+  /** Called around every executed action that may send synthetic mouse/keyboard input. */
+  beforeAction?: () => void;
+  afterAction?: () => void;
 }
 
 interface ActiveTarget {
@@ -526,10 +533,10 @@ export class CursorAgentManager {
       }
 
       if (typeof patch.maxSteps === 'number' && Number.isFinite(patch.maxSteps)) {
-        this.config.maxSteps = Math.max(1, Math.min(40, Math.round(patch.maxSteps)));
+        this.config.maxSteps = Math.max(1, Math.min(500, Math.round(patch.maxSteps)));
       }
       if (typeof patch.stepDelayMs === 'number' && Number.isFinite(patch.stepDelayMs)) {
-        this.config.stepDelayMs = Math.max(200, Math.min(4000, Math.round(patch.stepDelayMs)));
+        this.config.stepDelayMs = Math.max(0, Math.min(4000, Math.round(patch.stepDelayMs)));
       }
       if (typeof patch.requireApproval === 'boolean') {
         this.config.requireApproval = patch.requireApproval;
@@ -1037,7 +1044,13 @@ export class CursorAgentManager {
     }
 
     // Fallback or explicit full screen capture
-    const screenPng = await this.host.controller.captureScreenPngBase64(1280);
+    let screenPng: string | null = null;
+    await this.host.beforeScreenCapture?.();
+    try {
+      screenPng = await this.host.controller.captureScreenPngBase64(1280);
+    } finally {
+      this.host.afterScreenCapture?.();
+    }
     if (!screenPng) {
       throw new Error('Tidak dapat mengambil tangkapan layar target. Pastikan jendela tidak diminimize atau izin tangkapan layar aktif.');
     }
@@ -1137,13 +1150,11 @@ export class CursorAgentManager {
     }
 
     if (action.action === 'open_url' && action.url) {
-      this.host.emitToMain('fm:open-url-in-tab', {
-        url: action.url,
-        partition: 'persist:ws-default',
-        isIncognito: false,
-      });
+      if (/^https?:\/\//i.test(action.url)) {
+        await shell.openExternal(action.url);
+      }
       await sleep(1400, signal);
-      return { note: `Membuka ${action.url} di tab frameMuse`, nextTarget: target };
+      return { note: `Membuka ${action.url} di browser`, nextTarget: target };
     }
 
     if (action.action === 'launch_app' && action.app_target) {
@@ -1462,7 +1473,13 @@ export class CursorAgentManager {
           this.setStatus('running');
         }
 
-        const execResult = await this.executeAction(proposed, target, signal);
+        this.host.beforeAction?.();
+        let execResult: Awaited<ReturnType<CursorAgentManager['executeAction']>>;
+        try {
+          execResult = await this.executeAction(proposed, target, signal);
+        } finally {
+          this.host.afterAction?.();
+        }
         target = execResult.nextTarget;
         this.state.currentTargetLabel = target.label;
         stepEntry.status = 'executed';
