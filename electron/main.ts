@@ -9,6 +9,7 @@ import {
   WebContents,
 } from 'electron';
 import path from 'node:path';
+import { CursorAgentManager } from './cursorAgent';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
 import { FrameMuseExtensionsManager } from './extensionsManager';
@@ -24,6 +25,8 @@ import {
 import type {
   AnchorRect,
   ClearSiteDataPayload,
+  CursorAgentConfigUpdate,
+  CursorAgentRunRequest,
   DesktopAppLaunchConfig,
   DesktopWindowAction,
   DownloadAction,
@@ -52,6 +55,12 @@ const desktopFrameServer = new DesktopFrameServer({
   getMainWindow: () => mainWindow,
   emitToMain,
   controller: desktopController,
+});
+const cursorAgentManager = new CursorAgentManager({
+  getMainWindow: () => mainWindow,
+  emitToMain,
+  controller: desktopController,
+  frameServer: desktopFrameServer,
 });
 const extensionsManager = new FrameMuseExtensionsManager({
   getMainWindow: () => mainWindow,
@@ -685,11 +694,35 @@ function registerIpcHandlers(): void {
     await desktopFrameServer.disposeSession(sessionId);
     return { ok: true };
   });
+
+  // ── Built-in Multi-Provider Cursor Agent IPC ─────────────────────────────
+  ipcMain.handle('fm:agent-get-config', async () => {
+    await cursorAgentManager.init();
+    return cursorAgentManager.getPublicConfig();
+  });
+  ipcMain.handle('fm:agent-save-config', (_event, patch: CursorAgentConfigUpdate) =>
+    cursorAgentManager.saveConfig(patch)
+  );
+  ipcMain.handle('fm:agent-test-connection', (_event, override?: CursorAgentConfigUpdate) =>
+    cursorAgentManager.testConnection(override)
+  );
+  ipcMain.handle('fm:agent-get-state', () => cursorAgentManager.getStateSnapshot());
+  ipcMain.handle('fm:agent-start', (_event, request: CursorAgentRunRequest) =>
+    cursorAgentManager.startRun(request)
+  );
+  ipcMain.handle('fm:agent-stop', () => cursorAgentManager.stopRun());
+  ipcMain.handle(
+    'fm:agent-approval',
+    (_event, payload: { approved: boolean; userReply?: string }) =>
+      cursorAgentManager.respondApproval(payload)
+  );
+  ipcMain.handle('fm:agent-clear', () => cursorAgentManager.clearHistory());
 }
 
 app.whenReady().then(async () => {
   await desktopFrameServer.start();
   await extensionsManager.init();
+  await cursorAgentManager.init();
   registerIpcHandlers();
   createMainWindow();
 
@@ -701,6 +734,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  cursorAgentManager.dispose();
   desktopController.dispose();
   desktopFrameServer.stop();
 });

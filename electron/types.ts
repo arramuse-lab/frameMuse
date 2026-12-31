@@ -301,6 +301,25 @@ export interface FrameMuseBridge {
   undockAllDesktopSessions: () => Promise<{ ok: boolean }>;
   disposeDesktopAppSession: (sessionId: string) => Promise<{ ok: boolean }>;
 
+  // Built-in Multi-Provider Cursor Agent API
+  getCursorAgentConfig: () => Promise<CursorAgentConfigPublic>;
+  saveCursorAgentConfig: (
+    patch: CursorAgentConfigUpdate
+  ) => Promise<{ ok: boolean; config?: CursorAgentConfigPublic; error?: string }>;
+  testCursorAgentConnection: (
+    override?: CursorAgentConfigUpdate
+  ) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  getCursorAgentState: () => Promise<CursorAgentStateSnapshot>;
+  startCursorAgentRun: (
+    request: CursorAgentRunRequest
+  ) => Promise<{ ok: boolean; runId?: string; error?: string }>;
+  stopCursorAgentRun: () => Promise<{ ok: boolean }>;
+  respondCursorAgentApproval: (payload: {
+    approved: boolean;
+    userReply?: string;
+  }) => Promise<{ ok: boolean }>;
+  clearCursorAgentHistory: () => Promise<{ ok: boolean }>;
+
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
   onOpenUrlInTab: (listener: (event: OpenUrlInTabEvent) => void) => () => void;
@@ -312,4 +331,134 @@ export interface FrameMuseBridge {
   onExtensionTabCommand: (listener: (event: ExtensionTabCommandEvent) => void) => () => void;
   onExtensionTabGroup: (listener: (event: ExtensionTabGroupEvent) => void) => () => void;
   onDesktopSessionUpdated: (listener: (session: DesktopAppSessionInfo) => void) => () => void;
+  onCursorAgentState: (listener: (state: CursorAgentStateSnapshot) => void) => () => void;
+}
+
+// ── Built-in Multi-Provider Cursor Agent ────────────────────────────────────
+
+export type CursorAgentProvider = 'gemini' | 'openai' | 'openai-compatible';
+export type CursorAgentTargetMode = 'auto' | 'screen' | 'window' | 'active-tab';
+export type CursorAgentRunStatus =
+  | 'idle'
+  | 'running'
+  | 'waiting-approval'
+  | 'waiting-user'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export type CursorAgentActionType =
+  | 'click'
+  | 'double_click'
+  | 'right_click'
+  | 'move'
+  | 'drag'
+  | 'scroll'
+  | 'type_text'
+  | 'press_key'
+  | 'launch_app'
+  | 'switch_window'
+  | 'open_url'
+  | 'wait'
+  | 'ask_user'
+  | 'done';
+
+export interface CursorAgentAction {
+  thought: string;
+  action: CursorAgentActionType;
+  x?: number;
+  y?: number;
+  to_x?: number;
+  to_y?: number;
+  button?: 'left' | 'right' | 'middle';
+  direction?: 'up' | 'down';
+  amount?: number;
+  text?: string;
+  key?: string;
+  ctrl?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  meta?: boolean;
+  app_target?: string;
+  app_args?: string;
+  url?: string;
+  wait_ms?: number;
+  message?: string;
+}
+
+export interface CursorAgentConfigPublic {
+  provider: CursorAgentProvider;
+  geminiModel: string;
+  openaiModel: string;
+  customBaseUrl: string;
+  customModel: string;
+  hasGeminiKey: boolean;
+  geminiKeyHint?: string;
+  hasOpenaiKey: boolean;
+  openaiKeyHint?: string;
+  hasCustomKey: boolean;
+  customKeyHint?: string;
+  maxSteps: number;
+  stepDelayMs: number;
+  requireApproval: boolean;
+  keepHostVisible: boolean;
+}
+
+export interface CursorAgentConfigUpdate {
+  provider?: CursorAgentProvider;
+  geminiApiKey?: string;
+  clearGeminiApiKey?: boolean;
+  geminiModel?: string;
+  openaiApiKey?: string;
+  clearOpenaiApiKey?: boolean;
+  openaiModel?: string;
+  customBaseUrl?: string;
+  customApiKey?: string;
+  clearCustomApiKey?: boolean;
+  customModel?: string;
+  maxSteps?: number;
+  stepDelayMs?: number;
+  requireApproval?: boolean;
+  keepHostVisible?: boolean;
+}
+
+export interface CursorAgentStepLog {
+  id: string;
+  step: number;
+  timestamp: number;
+  thought: string;
+  action: CursorAgentAction;
+  summary: string;
+  status: 'pending' | 'executed' | 'rejected' | 'error' | 'done';
+  resultNote?: string;
+  targetLabel?: string;
+  thumbnailDataUrl?: string;
+}
+
+export interface CursorAgentRunRequest {
+  prompt: string;
+  targetMode: CursorAgentTargetMode;
+  targetHwnd?: string;
+  desktopSessionId?: string;
+  activeTabWebContentsId?: number;
+  activeTabUrl?: string;
+  activeTabTitle?: string;
+}
+
+export interface CursorAgentStateSnapshot {
+  runId: string | null;
+  status: CursorAgentRunStatus;
+  prompt: string;
+  provider: CursorAgentProvider;
+  model: string;
+  targetMode: CursorAgentTargetMode;
+  currentTargetLabel: string;
+  stepCount: number;
+  maxSteps: number;
+  steps: CursorAgentStepLog[];
+  pendingAction?: CursorAgentAction;
+  pendingSummary?: string;
+  pendingQuestion?: string;
+  finalMessage?: string;
+  error?: string;
 }

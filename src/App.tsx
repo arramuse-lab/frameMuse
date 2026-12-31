@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { AppEditorModal } from './components/AppEditorModal';
+import { CursorAgentPanel } from './components/CursorAgentPanel';
 import { DesktopAppsPanel } from './components/DesktopAppsPanel';
 import { DownloadPanel } from './components/DownloadPanel';
 import { ExtensionSidePanel } from './components/ExtensionSidePanel';
@@ -43,6 +44,7 @@ export function App() {
         <WebViewport />
 
         <ExtensionSidePanel />
+        {activePanel === 'cursor-agent' ? <CursorAgentPanel /> : null}
         {activePanel === 'downloads' ? <DownloadPanel /> : null}
         {activePanel === 'extensions' ? <ExtensionsPanel /> : null}
         {activePanel === 'desktop-apps' ? <DesktopAppsPanel /> : null}

@@ -94,11 +94,22 @@ export function useElectronEvents(): void {
       useBrowserStore.getState().upsertDesktopSession(session);
     });
 
-    // Hydrate installed Chrome extensions list immediately on startup.
+    const offCursorAgent = bridge.onCursorAgentState((agentState) => {
+      useBrowserStore.getState().setCursorAgentState(agentState);
+    });
+
+    // Hydrate installed Chrome extensions list and Cursor Agent state immediately on startup.
     void bridge
       .listExtensions()
       .then((list) => {
         useBrowserStore.getState().setExtensions(list);
+      })
+      .catch(() => undefined);
+
+    void bridge
+      .getCursorAgentState()
+      .then((agentState) => {
+        useBrowserStore.getState().setCursorAgentState(agentState);
       })
       .catch(() => undefined);
 
@@ -126,6 +137,7 @@ export function useElectronEvents(): void {
       offExtensionTabCommand();
       offExtensionTabGroup();
       offDesktopSession();
+      offCursorAgent();
       window.clearInterval(interval);
     };
   }, []);

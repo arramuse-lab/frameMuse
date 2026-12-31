@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  CursorAgentStateSnapshot,
   DesktopAppSessionInfo,
   ExtensionTabGroupEvent,
   InstalledExtensionInfo,
@@ -36,6 +37,7 @@ import type {
   Workspace,
 } from '../types/browser';
 import {
+  DEFAULT_WEB_AGENT_STATE,
   disposeDesktopSession,
   notifyExtensionSidePanelClosed,
   setElectronAdBlock,
@@ -167,6 +169,7 @@ interface BrowserStoreState {
   extensions: InstalledExtensionInfo[];
   extensionSidePanel: ExtensionSidePanelState | null;
   desktopSessions: Record<string, DesktopAppSessionInfo>;
+  cursorAgentState: CursorAgentStateSnapshot;
 
   hydrate: () => Promise<void>;
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -185,6 +188,7 @@ interface BrowserStoreState {
   setExtensionSidePanel: (panel: ExtensionSidePanelState | null) => void;
   closeExtensionSidePanel: () => void;
   upsertDesktopSession: (session: DesktopAppSessionInfo) => void;
+  setCursorAgentState: (agentState: CursorAgentStateSnapshot) => void;
   setTabWebContentsId: (tabId: string, webContentsId: number) => void;
   setTabDesktopSession: (tabId: string, sessionId: string, frameUrl: string) => void;
   activateTabByWebContentsId: (webContentsId: number) => void;
@@ -324,6 +328,7 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
   extensions: [],
   extensionSidePanel: null,
   desktopSessions: {},
+  cursorAgentState: DEFAULT_WEB_AGENT_STATE,
 
   hydrate: async () => {
     const saved = await loadPersistedState();
@@ -478,6 +483,10 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
           : t
       ),
     }));
+  },
+
+  setCursorAgentState: (agentState) => {
+    set({ cursorAgentState: agentState });
   },
 
   setTabWebContentsId: (tabId, webContentsId) => {

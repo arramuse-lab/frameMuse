@@ -1,5 +1,9 @@
 import type {
   AnchorRect,
+  CursorAgentConfigPublic,
+  CursorAgentConfigUpdate,
+  CursorAgentRunRequest,
+  CursorAgentStateSnapshot,
   DesktopAppLaunchConfig,
   DesktopAppSessionInfo,
   DesktopWindowAction,
@@ -282,6 +286,110 @@ export function disposeDesktopSession(sessionId: string): void {
   if (window.frameMuse) {
     void window.frameMuse.disposeDesktopAppSession(sessionId);
   }
+}
+
+// ── Built-in Multi-Provider Cursor Agent Helpers ─────────────────────────────
+
+export const DEFAULT_WEB_AGENT_CONFIG: CursorAgentConfigPublic = {
+  provider: 'gemini',
+  geminiModel: 'gemini-helium',
+  openaiModel: 'gpt-4o',
+  customBaseUrl: 'http://127.0.0.1:11434/v1',
+  customModel: 'qwen2.5vl:7b',
+  hasGeminiKey: false,
+  hasOpenaiKey: false,
+  hasCustomKey: false,
+  maxSteps: 15,
+  stepDelayMs: 750,
+  requireApproval: false,
+  keepHostVisible: false,
+};
+
+export const DEFAULT_WEB_AGENT_STATE: CursorAgentStateSnapshot = {
+  runId: null,
+  status: 'idle',
+  prompt: '',
+  provider: 'gemini',
+  model: 'gemini-helium',
+  targetMode: 'auto',
+  currentTargetLabel: 'Otomatis',
+  stepCount: 0,
+  maxSteps: 15,
+  steps: [],
+};
+
+export async function fetchCursorAgentConfig(): Promise<CursorAgentConfigPublic> {
+  if (!window.frameMuse) {
+    return DEFAULT_WEB_AGENT_CONFIG;
+  }
+  return window.frameMuse.getCursorAgentConfig();
+}
+
+export async function updateCursorAgentConfig(
+  patch: CursorAgentConfigUpdate
+): Promise<{ ok: boolean; config?: CursorAgentConfigPublic; error?: string }> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Pengaturan API Agen Kursor disimpan secara lokal pada aplikasi desktop Electron.',
+    };
+  }
+  return window.frameMuse.saveCursorAgentConfig(patch);
+}
+
+export async function testCursorAgentProvider(
+  override?: CursorAgentConfigUpdate
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Uji koneksi Agen Kursor memerlukan aplikasi desktop Electron.',
+    };
+  }
+  return window.frameMuse.testCursorAgentConnection(override);
+}
+
+export async function fetchCursorAgentState(): Promise<CursorAgentStateSnapshot> {
+  if (!window.frameMuse) {
+    return DEFAULT_WEB_AGENT_STATE;
+  }
+  return window.frameMuse.getCursorAgentState();
+}
+
+export async function launchCursorAgentRun(
+  request: CursorAgentRunRequest
+): Promise<{ ok: boolean; runId?: string; error?: string }> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Agen Kursor desktop memerlukan aplikasi desktop Windows/Electron frameMuse.',
+    };
+  }
+  return window.frameMuse.startCursorAgentRun(request);
+}
+
+export async function abortCursorAgentRun(): Promise<{ ok: boolean }> {
+  if (!window.frameMuse) {
+    return { ok: true };
+  }
+  return window.frameMuse.stopCursorAgentRun();
+}
+
+export async function sendCursorAgentApproval(payload: {
+  approved: boolean;
+  userReply?: string;
+}): Promise<{ ok: boolean }> {
+  if (!window.frameMuse) {
+    return { ok: false };
+  }
+  return window.frameMuse.respondCursorAgentApproval(payload);
+}
+
+export async function resetCursorAgentHistory(): Promise<{ ok: boolean }> {
+  if (!window.frameMuse) {
+    return { ok: true };
+  }
+  return window.frameMuse.clearCursorAgentHistory();
 }
 
 export function formatBytes(bytes: number): string {

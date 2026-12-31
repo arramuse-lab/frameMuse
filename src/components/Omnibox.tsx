@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bookmark,
+  Bot,
   Clock,
   Download,
   ExternalLink,
@@ -70,6 +71,7 @@ export function Omnibox() {
   const omniboxFocusTick = useBrowserStore((s) => s.omniboxFocusTick);
   const blockedTrackerCount = useBrowserStore((s) => s.blockedTrackerCount);
   const extensions = useBrowserStore((s) => s.extensions);
+  const cursorAgentState = useBrowserStore((s) => s.cursorAgentState);
 
   const navigateTab = useBrowserStore((s) => s.navigateTab);
   const goBack = useBrowserStore((s) => s.goBack);
@@ -516,6 +518,35 @@ export function Omnibox() {
               ))}
             </div>
           ) : null}
+
+          {/* Built-in Multi-Provider Cursor Agent */}
+          <button
+            type="button"
+            id="btn-cursor-agent"
+            onClick={() => togglePanel('cursor-agent')}
+            title="Agen Kursor AI — Gemini / ChatGPT / Ollama (Ctrl+Shift+A)"
+            aria-label="Buka panel Agen Kursor AI"
+            aria-pressed={activePanel === 'cursor-agent'}
+            className={`fm-transition fm-pressable relative flex h-8 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium ${
+              activePanel === 'cursor-agent'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <Bot className="h-4 w-4 shrink-0" />
+            <span className="hidden lg:inline">Agen AI</span>
+            {cursorAgentState.status === 'running' ||
+            cursorAgentState.status === 'waiting-approval' ||
+            cursorAgentState.status === 'waiting-user' ? (
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  cursorAgentState.status === 'running'
+                    ? 'animate-pulse bg-[var(--accent)]'
+                    : 'bg-amber-500'
+                }`}
+              />
+            ) : null}
+          </button>
 
           {/* Desktop & Local Apps Panel */}
           <button

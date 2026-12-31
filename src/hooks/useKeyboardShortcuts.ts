@@ -78,6 +78,9 @@ export function useKeyboardShortcuts(): void {
       } else if (key === 'b' && event.shiftKey) {
         event.preventDefault();
         store.togglePanel('bookmarks');
+      } else if (key === 'a' && event.shiftKey) {
+        event.preventDefault();
+        store.togglePanel('cursor-agent');
       }
     };
 

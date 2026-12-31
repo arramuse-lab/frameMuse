@@ -128,6 +128,7 @@ public static class FrameMuseWin32 {
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
 
     public static void EnableDpiAwareness() {
         try {
@@ -529,6 +530,141 @@ public static class FrameMuseWin32 {
             }
         }
     }
+
+    public static void SendScreenMouse(string action, double normX, double normY, string button, int deltaY) {
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        int sx = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * (sw - 1));
+        int sy = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * (sh - 1));
+
+        SetCursorPos(sx, sy);
+        System.Threading.Thread.Sleep(15);
+
+        if (action == "move") return;
+
+        var inputs = new List<INPUT>();
+        Action<uint, uint> pushMouse = (flags, data) => {
+            var inp = new INPUT { type = INPUT_MOUSE };
+            inp.U.mi = new MOUSEINPUT { dwFlags = flags, mouseData = data };
+            inputs.Add(inp);
+        };
+
+        uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+
+        if (action == "wheel") {
+            int wheelAmt = deltaY > 0 ? -120 : 120;
+            pushMouse(MOUSEEVENTF_WHEEL, (uint)wheelAmt);
+        } else if (action == "rightclick") {
+            pushMouse(MOUSEEVENTF_RIGHTDOWN, 0);
+            pushMouse(MOUSEEVENTF_RIGHTUP, 0);
+        } else if (action == "dblclick") {
+            var click1 = new INPUT[] {
+                new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } },
+                new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTUP } } }
+            };
+            SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
+            System.Threading.Thread.Sleep(35);
+            SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
+        } else if (action == "click") {
+            pushMouse(downFlag, 0);
+            pushMouse(upFlag, 0);
+        }
+
+        if (inputs.Count > 0) {
+            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        }
+    }
+
+    public static void SendScreenDrag(double fromNormX, double fromNormY, double toNormX, double toNormY, string button, int steps) {
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        int sx1 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormX)) * (sw - 1));
+        int sy1 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormY)) * (sh - 1));
+        int sx2 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormX)) * (sw - 1));
+        int sy2 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormY)) * (sh - 1));
+        int clampedSteps = Math.Max(4, Math.Min(30, steps <= 0 ? 12 : steps));
+
+        uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+
+        SetCursorPos(sx1, sy1);
+        System.Threading.Thread.Sleep(15);
+        var downArr = new INPUT[] {
+            new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } }
+        };
+        SendInput(1, downArr, Marshal.SizeOf(typeof(INPUT)));
+
+        for (int i = 1; i <= clampedSteps; i++) {
+            double t = (double)i / clampedSteps;
+            int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
+            int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
+            SetCursorPos(cx, cy);
+            System.Threading.Thread.Sleep(12);
+        }
+
+        var upArr = new INPUT[] {
+            new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } }
+        };
+        SendInput(1, upArr, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void SendGlobalVkCombo(ushort vk, bool ctrl, bool alt, bool shift, bool meta) {
+        var inputs = new List<INPUT>();
+        Action<ushort, uint> addKey = (k, flags) => {
+            var inp = new INPUT { type = INPUT_KEYBOARD };
+            inp.U.ki = new KEYBDINPUT { wVk = k, dwFlags = flags };
+            inputs.Add(inp);
+        };
+        if (ctrl) addKey(0x11, 0);
+        if (alt) addKey(0x12, 0);
+        if (shift) addKey(0x10, 0);
+        if (meta) addKey(0x5B, 0);
+        addKey(vk, 0);
+        addKey(vk, KEYEVENTF_KEYUP);
+        if (meta) addKey(0x5B, KEYEVENTF_KEYUP);
+        if (shift) addKey(0x10, KEYEVENTF_KEYUP);
+        if (alt) addKey(0x12, KEYEVENTF_KEYUP);
+        if (ctrl) addKey(0x11, KEYEVENTF_KEYUP);
+        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void SendGlobalUnicodeText(string text) {
+        if (string.IsNullOrEmpty(text)) return;
+        var inputs = new List<INPUT>();
+        foreach (char ch in text) {
+            var down = new INPUT { type = INPUT_KEYBOARD };
+            down.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE };
+            inputs.Add(down);
+            var up = new INPUT { type = INPUT_KEYBOARD };
+            up.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP };
+            inputs.Add(up);
+        }
+        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static string CaptureScreenBase64Png(int maxWidth) {
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        using (var bmp = new Bitmap(sw, sh, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.CopyFromScreen(0, 0, 0, 0, new Size(sw, sh), CopyPixelOperation.SourceCopy);
+            }
+            Bitmap finalBmp = bmp;
+            if (maxWidth > 0 && sw > maxWidth) {
+                int nh = Math.Max(1, (int)Math.Round(sh * ((double)maxWidth / sw)));
+                finalBmp = new Bitmap(bmp, new Size(maxWidth, nh));
+            }
+            try {
+                using (var ms = new MemoryStream()) {
+                    finalBmp.Save(ms, ImageFormat.Png);
+                    return Convert.ToBase64String(ms.ToArray());
+                }
+            } finally {
+                if (!ReferenceEquals(finalBmp, bmp)) finalBmp.Dispose();
+            }
+        }
+    }
 }
 "@
 
@@ -835,6 +971,119 @@ while ($true) {
                     }
                 }
                 Write-JsonLine @{ id = $id; ok = $true; data = $arr }
+            }
+            'sendScreenMouse' {
+                [FrameMuseWin32]::SendScreenMouse(
+                    [string]$req.action,
+                    [double]$req.normX,
+                    [double]$req.normY,
+                    [string]$req.button,
+                    [int]$req.deltaY
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendScreenDrag' {
+                $steps = if ($req.steps) { [int]$req.steps } else { 12 }
+                [FrameMuseWin32]::SendScreenDrag(
+                    [double]$req.fromNormX,
+                    [double]$req.fromNormY,
+                    [double]$req.toNormX,
+                    [double]$req.toNormY,
+                    [string]$req.button,
+                    $steps
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendGlobalKey' {
+                [FrameMuseWin32]::SendGlobalVkCombo(
+                    [uint16]$req.vk,
+                    [bool]$req.ctrl,
+                    [bool]$req.alt,
+                    [bool]$req.shift,
+                    [bool]$req.meta
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendGlobalText' {
+                [FrameMuseWin32]::SendGlobalUnicodeText([string]$req.text)
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'captureScreenPng' {
+                $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1280 }
+                $b64 = [FrameMuseWin32]::CaptureScreenBase64Png($maxW)
+                Write-JsonLine @{ id = $id; ok = ($b64.Length -gt 0); data = $b64 }
+            }
+            'launchSmartApp' {
+                $target = ([string]$req.target).Trim().Trim('"')
+                $argsStr = if ($req.args) { [string]$req.args } else { '' }
+                if ([string]::IsNullOrWhiteSpace($target)) {
+                    Write-JsonLine @{ id = $id; ok = $false; error = 'Target aplikasi kosong.' }
+                    break
+                }
+                $aliases = @{
+                    'notepad' = 'notepad.exe'
+                    'catatan' = 'notepad.exe'
+                    'word' = 'winword.exe'
+                    'microsoft word' = 'winword.exe'
+                    'ms word' = 'winword.exe'
+                    'winword' = 'winword.exe'
+                    'excel' = 'excel.exe'
+                    'microsoft excel' = 'excel.exe'
+                    'powerpoint' = 'powerpnt.exe'
+                    'ppt' = 'powerpnt.exe'
+                    'calc' = 'calc.exe'
+                    'calculator' = 'calc.exe'
+                    'kalkulator' = 'calc.exe'
+                    'paint' = 'mspaint.exe'
+                    'mspaint' = 'mspaint.exe'
+                    'explorer' = 'explorer.exe'
+                    'file explorer' = 'explorer.exe'
+                    'cmd' = 'cmd.exe'
+                    'command prompt' = 'cmd.exe'
+                    'powershell' = 'powershell.exe'
+                    'terminal' = 'wt.exe'
+                    'chrome' = 'chrome.exe'
+                    'google chrome' = 'chrome.exe'
+                    'edge' = 'msedge.exe'
+                    'microsoft edge' = 'msedge.exe'
+                    'settings' = 'ms-settings:'
+                    'pengaturan' = 'ms-settings:'
+                    'snipping tool' = 'snippingtool.exe'
+                    'task manager' = 'taskmgr.exe'
+                }
+                $lower = $target.ToLowerInvariant()
+                $resolved = $target
+                if ($aliases.ContainsKey($lower)) {
+                    $resolved = $aliases[$lower]
+                } elseif (-not (Test-Path -LiteralPath $target) -and ($target -notmatch '^[a-zA-Z0-9-]+:$')) {
+                    $startDirs = @(
+                        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+                        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+                        [Environment]::GetFolderPath('Desktop')
+                    ) | Where-Object { $_ -and (Test-Path $_) }
+                    $foundLnk = $null
+                    foreach ($dir in $startDirs) {
+                        $cand = Get-ChildItem -Path $dir -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue |
+                            Where-Object { $_.BaseName -like "*$target*" } |
+                            Sort-Object { $_.BaseName.Length } |
+                            Select-Object -First 1
+                        if ($cand) {
+                            $foundLnk = $cand.FullName
+                            break
+                        }
+                    }
+                    if ($foundLnk) {
+                        $resolved = $foundLnk
+                    }
+                }
+                $proc = $null
+                if ([string]::IsNullOrWhiteSpace($argsStr)) {
+                    $proc = Start-Process -FilePath $resolved -PassThru -ErrorAction Stop
+                } else {
+                    $proc = Start-Process -FilePath $resolved -ArgumentList $argsStr -PassThru -ErrorAction Stop
+                }
+                $launchedPid = if ($proc -and $proc.Id) { [int]$proc.Id } else { 0 }
+                Write-JsonLine @{ id = $id; ok = $true; data = @{ pid = $launchedPid; resolved = $resolved } }
             }
             default {
                 Write-JsonLine @{ id = $id; ok = $false; error = "Unknown cmd: $cmd" }
@@ -1492,6 +1741,122 @@ export class DesktopController {
       // Non-fatal fallback: direct visual click/drag/keyboard always continues working.
     }
     return [];
+  }
+
+  async dispatchScreenInput(input: DesktopAppInputEvent): Promise<{ ok: boolean; error?: string }> {
+    if (process.platform !== 'win32' || !this.win32) {
+      return { ok: false, error: 'Kontrol kursor layar penuh tersedia pada Windows desktop.' };
+    }
+    try {
+      if (input.kind === 'mouse' && input.action === 'drag') {
+        const res = await this.win32.send('sendScreenDrag', {
+          fromNormX: input.normX ?? 0.5,
+          fromNormY: input.normY ?? 0.5,
+          toNormX: input.toNormX ?? input.normX ?? 0.5,
+          toNormY: input.toNormY ?? input.normY ?? 0.5,
+          button: input.button ?? 'left',
+          steps: input.steps ?? 12,
+        });
+        return { ok: res.ok, error: res.error };
+      }
+      if (input.kind === 'mouse' || input.kind === 'wheel') {
+        const res = await this.win32.send('sendScreenMouse', {
+          action: input.kind === 'wheel' ? 'wheel' : input.action ?? 'click',
+          normX: input.normX ?? 0.5,
+          normY: input.normY ?? 0.5,
+          button: input.button ?? 'left',
+          deltaY: input.deltaY ?? 0,
+        });
+        return { ok: res.ok, error: res.error };
+      }
+      if (input.kind === 'text' && input.text) {
+        const res = await this.win32.send('sendGlobalText', { text: input.text });
+        return { ok: res.ok, error: res.error };
+      }
+      if (input.kind === 'key') {
+        const hasModifiers = Boolean(input.ctrl || input.alt || input.meta);
+        if (!hasModifiers && input.key && input.key.length === 1 && input.key !== ' ') {
+          const res = await this.win32.send('sendGlobalText', { text: input.key });
+          return { ok: res.ok, error: res.error };
+        }
+        const vk = domKeyToWindowsVk(input.key, input.code);
+        if (vk !== null) {
+          const res = await this.win32.send('sendGlobalKey', {
+            vk,
+            ctrl: Boolean(input.ctrl),
+            alt: Boolean(input.alt),
+            shift: Boolean(input.shift),
+            meta: Boolean(input.meta),
+          });
+          return { ok: res.ok, error: res.error };
+        }
+      }
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal mengirim input layar penuh.',
+      };
+    }
+  }
+
+  async captureScreenPngBase64(maxWidth = 1280): Promise<string | null> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('captureScreenPng', { maxWidth }, 4500);
+        if (res.ok && typeof res.data === 'string' && res.data.length > 0) {
+          return res.data;
+        }
+      } catch {
+        // Fall through to desktopCapturer screen fallback.
+      }
+    }
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: maxWidth, height: Math.round((maxWidth * 9) / 16) },
+      });
+      const primary = sources[0];
+      if (primary && !primary.thumbnail.isEmpty()) {
+        return primary.thumbnail.toPNG().toString('base64');
+      }
+    } catch {
+      // Ignore screen capture errors.
+    }
+    return null;
+  }
+
+  async launchAppSmart(
+    target: string,
+    args?: string
+  ): Promise<{ ok: boolean; pid?: number; resolved?: string; error?: string }> {
+    const clean = target.trim().replace(/^"(.*)"$/, '$1');
+    if (!clean) {
+      return { ok: false, error: 'Nama atau path aplikasi tidak boleh kosong.' };
+    }
+    if (existsSync(clean)) {
+      const direct = await this.launchExecutable({ executablePath: clean, args });
+      return { ...direct, resolved: clean };
+    }
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('launchSmartApp', { target: clean, args: args ?? '' }, 10000);
+        if (res.ok) {
+          const data = (res.data ?? {}) as { pid?: number; resolved?: string };
+          return { ok: true, pid: data.pid, resolved: data.resolved ?? clean };
+        }
+        return { ok: false, error: res.error ?? `Gagal membuka aplikasi "${clean}".` };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : `Gagal membuka aplikasi "${clean}".`,
+        };
+      }
+    }
+    return {
+      ok: false,
+      error: `Aplikasi "${clean}" tidak ditemukan pada platform ini.`,
+    };
   }
 
   dispose(): void {

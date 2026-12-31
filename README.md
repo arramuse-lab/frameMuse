@@ -74,11 +74,16 @@ frameMuse/
    - Ditenagai **Electron 45 (Chromium 156)** dan `@p2plabs/peersky-chrome-extensions` yang mendukung API ekstensi modern (`chrome.sidePanel`, `chrome.tabs`, `chrome.tabGroups`, `chrome.debugger`, `chrome.scripting`, `chrome.commands`, `chrome.declarativeNetRequest`, `chrome.storage`, `chrome.alarms`, `chrome.contextMenus`, `chrome.action`, `chrome.webNavigation`, `chrome.cookies`).
    - Dapat memasang langsung ekstensi dari tautan **Chrome Web Store** (termasuk **Muse dari Meta**: `https://chromewebstore.google.com/detail/jnakhhjmpmoohbjgfccbccfoifnmbdjd`) — otomatis mengunduh paket CRX3 resmi, mempertahankan ID ekstensi asli dari kunci publik tanda tangan CRX3, membukanya di **Extension Side Panel** bawaan `frameMuse` (termasuk pintasan `Alt+Shift+C`), serta mendukung instalasi berkas `.crx`/`.zip` dan folder *unpacked*.
 
-4. **Mode Web Murni (`<iframe>` Fallback)**
+4. **Agen Kursor AI Bawaan (Multi-Provider: Gemini API, ChatGPT / OpenAI, Ollama / Custom)**
+   - Panel **Agen AI** (`Ctrl+Shift+A`) memungkinkan Anda memerintahkan kursor dan keyboard Windows secara langsung lewat prompt berbahasa Indonesia/Inggris menggunakan **Google Gemini API** (`@google/genai`, default `gemini-helium`), **OpenAI / ChatGPT API** (`gpt-4o`, `gpt-4.1`, dll.), atau **endpoint OpenAI-compatible** (Ollama lokal / OpenRouter).
+   - Dapat membuka aplikasi Windows lain secara otomatis (`launch_app` mendukung nama aplikasi seperti `notepad`, `word`, `excel`, `calc`, `capcut`, `vmix`, pencarian shortcut Start Menu, maupun path `.exe`), beralih antar-jendela (`switch_window`), mengamati screenshot + daftar elemen tombol Windows UI Automation, serta mengeksekusi klik, double-click, klik kanan, drag, scroll, ketik teks, dan pintasan keyboard.
+   - Dilengkapi enkripsi API Key lokal (`safeStorage`), mode **Konfirmasi Tiap Langkah**, log visual tangkapan layar per langkah, dan pintasan **Stop Darurat global (`Ctrl+Shift+Esc`)**.
+
+5. **Mode Web Murni (`<iframe>` Fallback)**
    - Saat dibuka di browser biasa (tanpa Electron), aplikasi otomatis memakai `<iframe>` dengan atribut `sandbox` ketat dan banner informatif bila situs tujuan memblokir penyematan karena `X-Frame-Options` atau `CSP frame-ancestors`, lengkap dengan tombol **Buka di tab baru**.
    - Kontrol aplikasi lokal dan instalasi ekstensi Chrome tersedia penuh pada versi desktop Electron (`npm run electron:dev` atau installer Windows `.exe`).
 
-5. **Keamanan Inti**
+6. **Keamanan Inti**
    - Skema web berbahaya (`javascript:`, `vbscript:`, `file:`, `data:`, `chrome:`, `electron:`) ditolak di parser Omnibox (`src/utils/url.ts`) maupun di main process (`electron/security.ts`). Halaman `chrome-extension://` hanya diizinkan untuk ekstensi yang benar-benar terpasang di sesi workspace aktif.
    - Koneksi `http://` memunculkan strip peringatan amber di bawah bilah alamat.
    - Kesalahan sertifikat SSL dicegat oleh `certificate-error` dan ditampilkan di `ErrorPage`.

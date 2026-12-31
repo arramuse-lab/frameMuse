@@ -3,6 +3,9 @@ import type {
   AnchorRect,
   CertificateErrorEvent,
   ClearSiteDataPayload,
+  CursorAgentConfigUpdate,
+  CursorAgentRunRequest,
+  CursorAgentStateSnapshot,
   DesktopAppLaunchConfig,
   DesktopAppSessionInfo,
   DesktopWindowAction,
@@ -93,6 +96,20 @@ const bridge: FrameMuseBridge = {
   disposeDesktopAppSession: (sessionId: string) =>
     ipcRenderer.invoke('fm:desktop-dispose-session', sessionId),
 
+  // Built-in Multi-Provider Cursor Agent
+  getCursorAgentConfig: () => ipcRenderer.invoke('fm:agent-get-config'),
+  saveCursorAgentConfig: (patch: CursorAgentConfigUpdate) =>
+    ipcRenderer.invoke('fm:agent-save-config', patch),
+  testCursorAgentConnection: (override?: CursorAgentConfigUpdate) =>
+    ipcRenderer.invoke('fm:agent-test-connection', override),
+  getCursorAgentState: () => ipcRenderer.invoke('fm:agent-get-state'),
+  startCursorAgentRun: (request: CursorAgentRunRequest) =>
+    ipcRenderer.invoke('fm:agent-start', request),
+  stopCursorAgentRun: () => ipcRenderer.invoke('fm:agent-stop'),
+  respondCursorAgentApproval: (payload: { approved: boolean; userReply?: string }) =>
+    ipcRenderer.invoke('fm:agent-approval', payload),
+  clearCursorAgentHistory: () => ipcRenderer.invoke('fm:agent-clear'),
+
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>
     subscribe<ElectronDownloadEvent>('fm:download-updated', listener),
@@ -114,6 +131,8 @@ const bridge: FrameMuseBridge = {
     subscribe<ExtensionTabGroupEvent>('fm:extension-tab-group', listener),
   onDesktopSessionUpdated: (listener: (session: DesktopAppSessionInfo) => void) =>
     subscribe<DesktopAppSessionInfo>('fm:desktop-session-updated', listener),
+  onCursorAgentState: (listener: (state: CursorAgentStateSnapshot) => void) =>
+    subscribe<CursorAgentStateSnapshot>('fm:agent-state', listener),
 };
 
 contextBridge.exposeInMainWorld('frameMuse', bridge);

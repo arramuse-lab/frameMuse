@@ -20,6 +20,7 @@
     "electron:build:win": "npm run build:all && electron-builder --win --x64 --publish never"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@p2plabs/peersky-chrome-extensions": "^2.0.1",
     "fflate": "^0.8.4",
     "lucide-react": "^0.511.0",

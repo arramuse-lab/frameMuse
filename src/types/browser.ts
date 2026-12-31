@@ -21,7 +21,8 @@ export type ActivePanel =
   | 'bookmarks'
   | 'settings'
   | 'extensions'
-  | 'desktop-apps';
+  | 'desktop-apps'
+  | 'cursor-agent';
 
 export type TabErrorCode =
   | 'offline'
