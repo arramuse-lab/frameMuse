@@ -743,6 +743,47 @@ function registerIpcHandlers(): void {
       cursorAgentManager.respondApproval(payload)
   );
   ipcMain.handle('fm:agent-clear', () => cursorAgentManager.clearHistory());
+  ipcMain.handle('fm:agent-memory-get', async () => {
+    await cursorAgentManager.init();
+    return cursorAgentManager.memory.getSnapshot();
+  });
+  ipcMain.handle('fm:agent-memory-save-md', async (_event, markdown: string) => {
+    try {
+      const snapshot = await cursorAgentManager.memory.saveMemoryMarkdown(markdown);
+      return { ok: true, snapshot };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal menyimpan MEMORY.md.',
+      };
+    }
+  });
+  ipcMain.handle('fm:agent-memory-reset-md', async () => {
+    try {
+      const snapshot = await cursorAgentManager.memory.resetMemoryMarkdown();
+      return { ok: true, snapshot };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal mengatur ulang MEMORY.md.',
+      };
+    }
+  });
+  ipcMain.handle(
+    'fm:agent-memory-delete',
+    async (_event, payload: { kind: 'skill' | 'episode'; id: string }) => {
+      const snapshot = await cursorAgentManager.memory.deleteItem(payload.kind, payload.id);
+      return { ok: true, snapshot };
+    }
+  );
+  ipcMain.handle('fm:agent-memory-consolidate', async () => {
+    const res = await cursorAgentManager.memory.consolidate();
+    return { ok: true, ...res };
+  });
+  ipcMain.handle('fm:agent-memory-clear', async () => {
+    const snapshot = await cursorAgentManager.memory.clearLearnedMemory();
+    return { ok: true, snapshot };
+  });
 }
 
 app.whenReady().then(async () => {

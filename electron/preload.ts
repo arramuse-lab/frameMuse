@@ -109,6 +109,14 @@ const bridge: FrameMuseBridge = {
   respondCursorAgentApproval: (payload: { approved: boolean; userReply?: string }) =>
     ipcRenderer.invoke('fm:agent-approval', payload),
   clearCursorAgentHistory: () => ipcRenderer.invoke('fm:agent-clear'),
+  getAgentMemorySnapshot: () => ipcRenderer.invoke('fm:agent-memory-get'),
+  saveAgentMemoryMarkdown: (markdown: string) =>
+    ipcRenderer.invoke('fm:agent-memory-save-md', markdown),
+  resetAgentMemoryMarkdown: () => ipcRenderer.invoke('fm:agent-memory-reset-md'),
+  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode'; id: string }) =>
+    ipcRenderer.invoke('fm:agent-memory-delete', payload),
+  consolidateAgentMemory: () => ipcRenderer.invoke('fm:agent-memory-consolidate'),
+  clearAgentLearnedMemory: () => ipcRenderer.invoke('fm:agent-memory-clear'),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>

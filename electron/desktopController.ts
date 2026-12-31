@@ -1158,6 +1158,50 @@ while ($true) {
                 $launchedPid = if ($proc -and $proc.Id) { [int]$proc.Id } else { 0 }
                 Write-JsonLine @{ id = $id; ok = $true; data = @{ pid = $launchedPid; resolved = $resolved } }
             }
+            'getForegroundWindow' {
+                $fg = [FrameMuseWin32]::GetForegroundWindow()
+                $sw = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(0))
+                $sh = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(1))
+                if ($fg -eq [IntPtr]::Zero -or -not [FrameMuseWin32]::IsWindow($fg)) {
+                    Write-JsonLine @{ id = $id; ok = $true; data = $null }
+                    break
+                }
+                [uint32]$fgPid = 0
+                [void][FrameMuseWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+                $len = [FrameMuseWin32]::GetWindowTextLength($fg)
+                $title = ''
+                if ($len -gt 0) {
+                    $sb = New-Object System.Text.StringBuilder ($len + 1)
+                    [void][FrameMuseWin32]::GetWindowText($fg, $sb, $sb.Capacity)
+                    $title = $sb.ToString().Trim()
+                }
+                $procName = ''
+                try {
+                    if ($fgPid -gt 0) {
+                        $p = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+                        if ($p) { $procName = $p.ProcessName }
+                    }
+                } catch {}
+                $r = [FrameMuseWin32]::GetAccurateRect($fg)
+                Write-JsonLine @{
+                    id = $id
+                    ok = $true
+                    data = @{
+                        hwnd = $fg.ToInt64().ToString()
+                        pid = [int]$fgPid
+                        title = $title
+                        processName = $procName
+                        bounds = @{
+                            x = $r.Left
+                            y = $r.Top
+                            width = ($r.Right - $r.Left)
+                            height = ($r.Bottom - $r.Top)
+                        }
+                        screenWidth = $sw
+                        screenHeight = $sh
+                    }
+                }
+            }
             default {
                 Write-JsonLine @{ id = $id; ok = $false; error = "Unknown cmd: $cmd" }
             }
@@ -1994,6 +2038,48 @@ export class DesktopController {
       ok: false,
       error: `Aplikasi "${clean}" tidak ditemukan pada platform ini.`,
     };
+  }
+
+  async getForegroundWindow(): Promise<{
+    hwnd: string;
+    pid: number;
+    title: string;
+    processName: string;
+    bounds: WindowBounds;
+    screenWidth: number;
+    screenHeight: number;
+  } | null> {
+    if (process.platform !== 'win32' || !this.win32) {
+      return null;
+    }
+    try {
+      const res = await this.win32.send('getForegroundWindow', {}, 2500);
+      if (res.ok && res.data && typeof res.data === 'object') {
+        const d = res.data as {
+          hwnd?: string;
+          pid?: number;
+          title?: string;
+          processName?: string;
+          bounds?: WindowBounds;
+          screenWidth?: number;
+          screenHeight?: number;
+        };
+        if (d.hwnd && d.bounds) {
+          return {
+            hwnd: String(d.hwnd),
+            pid: Number(d.pid ?? 0),
+            title: String(d.title ?? ''),
+            processName: String(d.processName ?? ''),
+            bounds: d.bounds,
+            screenWidth: Math.max(1, Number(d.screenWidth ?? 1920)),
+            screenHeight: Math.max(1, Number(d.screenHeight ?? 1080)),
+          };
+        }
+      }
+    } catch {
+      // Ignore foreground query errors.
+    }
+    return null;
   }
 
   dispose(): void {

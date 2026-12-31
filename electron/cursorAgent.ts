@@ -12,6 +12,19 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
+import {
+  AgentMemoryEngine,
+  computeFallbackVisualFingerprint,
+  computeVisualDiff,
+  computeVisualFingerprintFromBitmap,
+  createWorkingMemory,
+  evaluateLoopGuard,
+  recordLoopGuardOutcome,
+  scrubSensitiveText,
+  type RetrievedMemoryContext,
+  type VisualFingerprint,
+  type WorkingMemoryState,
+} from './agentMemory';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
 import type {
@@ -24,6 +37,7 @@ import type {
   CursorAgentRunStatus,
   CursorAgentStateSnapshot,
   CursorAgentStepLog,
+  CursorAgentStrategy,
   DesktopUiElementInfo,
   DesktopWindowInfo,
 } from './types';
@@ -77,6 +91,8 @@ interface ObservationSnapshot {
   thumbnailDataUrl: string;
   targetLabel: string;
   targetKind: ActiveTarget['kind'];
+  activeAppContext: string;
+  visualFingerprint: VisualFingerprint;
   uiElements: DesktopUiElementInfo[];
   openWindows: DesktopWindowInfo[];
 }
@@ -115,7 +131,28 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
   properties: {
     thought: {
       type: 'string',
-      description: 'Penjelasan singkat langkah berikutnya dalam Bahasa Indonesia.',
+      description: 'Penalaran singkat langkah berikutnya dalam Bahasa Indonesia.',
+    },
+    subgoal: {
+      type: 'string',
+      description: 'Sub-tujuan aktif saat ini pada Goal Stack (Tier 1).',
+    },
+    reflection: {
+      type: 'string',
+      description:
+        'Evaluasi jujur hasil langkah sebelumnya (berhasil / gagal / layar tidak berubah) dan alasan pemilihan strategi baru.',
+    },
+    strategy: {
+      type: 'string',
+      enum: [
+        'deterministic_shortcut',
+        'uia_control',
+        'visual_gui',
+        'app_switch',
+        'recovery',
+        'hitl',
+      ],
+      description: 'Strategi eksekusi yang dipilih (utamakan deterministic_shortcut / uia_control sebelum visual_gui).',
     },
     action: {
       type: 'string',
@@ -136,6 +173,11 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
         'done',
       ],
     },
+    element_id: {
+      type: 'string',
+      description:
+        'ID elemen dari daftar Elemen UI Terdeteksi (mis. "uia-4") untuk klik deterministik tepat di tengah kontrol.',
+    },
     x: { type: 'number', description: 'Koordinat X ternormalisasi 0..1000 (0=kiri, 1000=kanan).' },
     y: { type: 'number', description: 'Koordinat Y ternormalisasi 0..1000 (0=atas, 1000=bawah).' },
     to_x: { type: 'number', description: 'Koordinat X tujuan 0..1000 untuk aksi drag.' },
@@ -144,44 +186,74 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
     direction: { type: 'string', enum: ['up', 'down'] },
     amount: { type: 'number', description: 'Jumlah klik scroll (1..8).' },
     text: { type: 'string', description: 'Teks untuk diketik pada aksi type_text.' },
-    key: { type: 'string', description: 'Nama tombol keyboard mis. Enter, Tab, Escape, Backspace, a, s, c, v, F5.' },
+    key: {
+      type: 'string',
+      description: 'Nama tombol keyboard mis. Enter, Tab, Escape, Backspace, a, l, t, s, c, v, F5, 1..8.',
+    },
     ctrl: { type: 'boolean' },
     alt: { type: 'boolean' },
     shift: { type: 'boolean' },
     meta: { type: 'boolean' },
     app_target: {
       type: 'string',
-      description: 'Nama aplikasi Windows (mis. notepad, word, excel, calc, capcut, vmix) atau path .exe untuk launch_app/switch_window.',
+      description:
+        'Nama aplikasi Windows (mis. notepad, word, excel, calc, capcut, vmix, chrome) atau path .exe untuk launch_app/switch_window.',
     },
     app_args: { type: 'string', description: 'Argumen opsional saat menjalankan aplikasi.' },
     url: { type: 'string', description: 'URL lengkap https://... untuk aksi open_url.' },
     wait_ms: { type: 'number', description: 'Durasi tunggu dalam milidetik (300..5000).' },
-    message: { type: 'string', description: 'Ringkasan hasil akhir (done) atau pertanyaan untuk pengguna (ask_user).' },
+    message: {
+      type: 'string',
+      description: 'Ringkasan hasil akhir (done) atau pertanyaan/eskalasi untuk pengguna (ask_user).',
+    },
+    milestone_completed: {
+      type: 'string',
+      description: 'Isi jika sebuah sub-tujuan baru saja terverifikasi selesai pada layar.',
+    },
+    lesson_learned: {
+      type: 'string',
+      description:
+        'Pelajaran/trik baru yang terbukti efektif (terutama saat berhasil keluar dari kebuntuan) untuk disimpan ke Memori Jangka Panjang.',
+    },
+    remember_key: {
+      type: 'string',
+      description: 'Nama variabel lintas-aplikasi (Tier 1 Scratchpad) yang perlu diingat.',
+    },
+    remember_value: {
+      type: 'string',
+      description: 'Nilai variabel lintas-aplikasi (dilarang menyimpan password/OTP/API key).',
+    },
   },
   required: ['thought', 'action'],
 };
 
-const SYSTEM_INSTRUCTION = `Kamu adalah Agen Kursor Desktop AI bawaan di dalam aplikasi frameMuse pada Windows.
-Tugasmu adalah menyelesaikan perintah pengguna dengan melihat tangkapan layar saat ini (dan daftar elemen UI Windows jika tersedia) lalu memilih SATU aksi paling tepat setiap langkahnya.
+const SYSTEM_INSTRUCTION = `Kamu adalah Agen Kursor Desktop AI otonom berbasis arsitektur Memori 6-Tier (MEMORY.md) di Windows.
+Tugasmu adalah menyelesaikan perintah pengguna dengan penalaran adaptif yang terus berkembang: pecah tugas menjadi sub-tujuan, verifikasi hasil setiap langkah, hindari pengulangan buta, dan pelajari strategi yang efektif.
+
+PRINSIP INTI (WAJIB DIPATUHI):
+1. OBSERVE-BEFORE-ACT: Selalu periksa Jendela Aktif, Elemen UIA, dan Screenshot sebelum bertindak. Jangan berasumsi fokus jendela/tab sudah benar.
+2. DETERMINISTIK SEBELUM VISUAL (Programmatic-First, GUI-Fallback):
+   - Jika ada tombol/tab/kolom di "Elemen UI Terdeteksi", utamakan klik memakai "element_id" (mis. "uia-5") bersama (x, y)-nya.
+   - Utamakan pintasan keyboard deterministik ("press_key") dibanding menebak klik kecil: contoh di Chrome/Edge gunakan Ctrl+L untuk address bar, Ctrl+T tab baru, Ctrl+Tab / Ctrl+1..8 pindah tab, Enter untuk konfirmasi, Escape untuk tutup popup / keluar Excel Edit Mode, Ctrl+S untuk simpan, Alt+Tab / switch_window untuk pindah aplikasi.
+   - Untuk membuka URL baru, gunakan "open_url" atau Ctrl+L + type_text + Enter.
+   - Untuk membuka aplikasi Windows, gunakan "launch_app"; jika sudah terbuka di daftar jendela, gunakan "switch_window".
+3. POST-ACTION VERIFICATION & ANTI-REPEAT (LOOP GUARD):
+   - Selalu baca status [TERVERIFIKASI: layar berubah] vs [PERINGATAN: layar TIDAK BERUBAH] pada riwayat langkah.
+   - DILARANG KERAS mengulang klik di koordinat yang sama/berdekatan jika langkah sebelumnya tidak mengubah layar atau masuk daftar "AKSI DIBLOKIR LOOP GUARD"!
+   - Jika sebuah aksi gagal mengubah layar: tulis evaluasi jujur di "reflection" (apakah jendela belum fokus? tertutup dialog? butuh double_click? salah area?) lalu WAJIB GANTI STRATEGI (mis. pakai shortcut keyboard, switch_window dulu, klik elemen UIA berbeda, scroll, atau open_url).
+4. BERKEMBANG & BELAJAR (ADAPTIVE MEMORY):
+   - Manfaatkan "SKILL PROSEDURAL TERPELAJARI" & "PENGALAMAN PEMULIHAN EPISODIK" dari memori bila relevan.
+   - Isi "subgoal" agar rencana tetap terarah, "milestone_completed" saat tahapan selesai, dan "lesson_learned" saat menemukan cara yang terbukti berhasil keluar dari kendala.
+   - Gunakan "remember_key" & "remember_value" saat perlu memindahkan data antar aplikasi (JANGAN simpan password/OTP/API key).
+5. ZERO-TRUST & HITL:
+   - Minta konfirmasi lewat "ask_user" sebelum aksi berisiko tinggi (hapus file permanen, transaksi finansial, kirim pesan sensitif ke eksternal, atau CAPTCHA/MFA).
+   - Segera kembalikan aksi "done" begitu hasil akhir perintah pengguna sudah terlihat terverifikasi di layar.
 
 ATURAN KOORDINAT:
-- Semua koordinat x, y, to_x, to_y memakai skala 0 sampai 1000 terhadap gambar screenshot yang dikirim:
-  - x = 0 adalah tepi paling kiri gambar, x = 1000 adalah tepi paling kanan gambar.
-  - y = 0 adalah tepi paling atas gambar, y = 1000 adalah tepi paling bawah gambar.
-- Jika daftar "Elemen UI Terdeteksi" menyertakan koordinat (x, y) untuk tombol/kolom yang ingin diklik, utamakan memakai koordinat dari daftar tersebut karena sangat presisi.
-
-ATURAN AKSI:
-1. Untuk membuka aplikasi Windows lain (Notepad, Word, Excel, Kalkulator, Paint, CapCut, vMix, OBS, Chrome, atau path .exe), gunakan aksi "launch_app" dengan app_target (contoh: "notepad", "word", "calc", "capcut", atau path lengkap .exe).
-2. Jika aplikasi yang diminta sudah ada di daftar "Jendela Terbuka", gunakan "switch_window" dengan app_target berupa potongan judul/nama prosesnya.
-3. Sebelum mengetik ("type_text"), pastikan kolom teks/editor sudah fokus (klik dulu jika belum fokus).
-4. Untuk menyimpan, salin, tempel, atau perintah cepat, gunakan "press_key" (mis. key: "s", ctrl: true untuk Ctrl+S; key: "Enter" untuk Enter).
-5. Jangan mengulang aksi yang sama persis berulang kali jika layar tidak berubah — coba pendekatan lain (mis. klik elemen berbeda, pakai pintasan keyboard, atau tanya pengguna via "ask_user").
-6. Jika perintah pengguna sudah tuntas dan terlihat hasilnya di layar, segera kembalikan aksi "done" dengan ringkasan jelas di field "message".
-7. Untuk aksi berisiko tinggi (hapus file permanen, bayar/checkout, kirim pesan penting ke orang lain), gunakan "ask_user" untuk konfirmasi dulu.
+- Skala x, y, to_x, to_y adalah 0..1000 (0=kiri/atas, 1000=kanan/bawah) terhadap screenshot aktif.
 
 OUTPUT WAJIB:
-Kembalikan HANYA SATU objek JSON valid tanpa teks tambahan di luar JSON sesuai skema:
-{"thought":"...","action":"...","x":500,"y":500,...}`;
+Kembalikan HANYA SATU objek JSON valid tanpa teks tambahan di luar JSON sesuai skema.`;
 
 function maskApiKey(key: string): string | undefined {
   const trimmed = key.trim();
@@ -292,6 +364,38 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
     }
   }
   if (typeof parsed.message === 'string') action.message = parsed.message.trim();
+  if (typeof parsed.element_id === 'string' && parsed.element_id.trim()) {
+    action.element_id = parsed.element_id.trim();
+  }
+  if (typeof parsed.subgoal === 'string' && parsed.subgoal.trim()) {
+    action.subgoal = parsed.subgoal.trim().slice(0, 180);
+  }
+  if (typeof parsed.milestone_completed === 'string' && parsed.milestone_completed.trim()) {
+    action.milestone_completed = parsed.milestone_completed.trim().slice(0, 180);
+  }
+  if (typeof parsed.reflection === 'string' && parsed.reflection.trim()) {
+    action.reflection = parsed.reflection.trim().slice(0, 260);
+  }
+  const rawStrategy = typeof parsed.strategy === 'string' ? parsed.strategy.trim() : '';
+  if (
+    rawStrategy === 'deterministic_shortcut' ||
+    rawStrategy === 'uia_control' ||
+    rawStrategy === 'visual_gui' ||
+    rawStrategy === 'app_switch' ||
+    rawStrategy === 'recovery' ||
+    rawStrategy === 'hitl'
+  ) {
+    action.strategy = rawStrategy as CursorAgentStrategy;
+  }
+  if (typeof parsed.lesson_learned === 'string' && parsed.lesson_learned.trim()) {
+    action.lesson_learned = parsed.lesson_learned.trim().slice(0, 220);
+  }
+  if (typeof parsed.remember_key === 'string' && parsed.remember_key.trim()) {
+    action.remember_key = parsed.remember_key.trim().slice(0, 48);
+  }
+  if (typeof parsed.remember_value === 'string' && parsed.remember_value.trim()) {
+    action.remember_value = parsed.remember_value.trim().slice(0, 180);
+  }
 
   return action;
 }
@@ -340,6 +444,7 @@ export function formatActionSummary(action: CursorAgentAction): string {
 
 export class CursorAgentManager {
   private readonly host: CursorAgentHost;
+  readonly memory = new AgentMemoryEngine();
   private config: PersistedAgentConfig = { ...DEFAULT_CONFIG };
   private secrets: ResolvedSecrets = {
     geminiApiKey: '',
@@ -409,6 +514,7 @@ export class CursorAgentManager {
       return;
     }
     this.initialized = true;
+    await this.memory.init();
     const cfgPath = this.getConfigPath();
     if (!existsSync(cfgPath)) {
       return;
@@ -768,6 +874,10 @@ export class CursorAgentManager {
     maxSteps: number;
     observation: ObservationSnapshot;
     historyText: string;
+    workingMemory: WorkingMemoryState;
+    retrievedMemory: RetrievedMemoryContext;
+    blockedOnCurrentScreen: string[];
+    loopIntervention?: string;
     extraUserNote?: string;
     signal: AbortSignal;
   }): Promise<CursorAgentAction> {
@@ -781,10 +891,10 @@ export class CursorAgentManager {
             .map((el) => {
               const cx = Math.round((el.normX + el.normW / 2) * 1000);
               const cy = Math.round((el.normY + el.normH / 2) * 1000);
-              return `- [${el.controlType}] "${el.name}" di (x:${cx}, y:${cy})${el.isEnabled ? '' : ' [nonaktif]'}`;
+              return `- [${el.id} | ${el.controlType}] "${el.name}" di (x:${cx}, y:${cy})${el.isEnabled ? '' : ' [nonaktif]'}`;
             })
             .join('\n')
-        : '(Tidak ada elemen UIA terdeteksi — gunakan analisis visual screenshot dengan koordinat 0..1000.)';
+        : '(Tidak ada elemen UIA terdeteksi — gunakan analisis visual screenshot atau pintasan keyboard deterministik.)';
 
     const winSummary =
       params.observation.openWindows.length > 0
@@ -794,23 +904,79 @@ export class CursorAgentManager {
             .join('\n')
         : '(Tidak ada jendela desktop lain terdeteksi.)';
 
-    const userPrompt = [
+    const doctrineBlock = this.memory.buildContextualDoctrine(
+      params.observation.activeAppContext,
+      params.prompt
+    );
+
+    const varsEntries = Object.entries(params.workingMemory.crossAppVars);
+    const workingMemLines: string[] = [
+      `- Sub-tujuan aktif: ${params.workingMemory.currentSubgoal}`,
+      `- Milestone terverifikasi (${params.workingMemory.completedMilestones.length}): ${
+        params.workingMemory.completedMilestones.length > 0
+          ? params.workingMemory.completedMilestones.slice(-6).join(' -> ')
+          : '(belum ada)'
+      }`,
+      `- Streak layar tidak berubah: ${params.workingMemory.noChangeStreak} | Kegagalan strategi: ${params.workingMemory.strategyFailureCount}`,
+    ];
+    if (varsEntries.length > 0) {
+      workingMemLines.push(
+        `- Variabel lintas-app: ${varsEntries.map(([k, v]) => `${k}="${v}"`).join(', ')}`
+      );
+    }
+
+    const sections: string[] = [
       `PERINTAH PENGGUNA: ${params.prompt}`,
       `LANGKAH: ${params.step} dari ${params.maxSteps}`,
-      `TARGET AKTIF SAAT INI: ${params.observation.targetLabel} (mode: ${params.observation.targetKind})`,
+      `TARGET AKTIF: ${params.observation.targetLabel} (mode: ${params.observation.targetKind})`,
+      `KONTEKS APLIKASI FOREGROUND (Tier 0): ${params.observation.activeAppContext} [digest:${params.observation.visualFingerprint.digest}]`,
+      '',
+      doctrineBlock,
+    ];
+
+    if (params.retrievedMemory.promptBlock) {
+      sections.push('', params.retrievedMemory.promptBlock);
+    }
+
+    sections.push('', 'MEMORI KERJA (Tier 1):', ...workingMemLines);
+
+    if (params.blockedOnCurrentScreen.length > 0) {
+      sections.push(
+        '',
+        'AKSI DIBLOKIR LOOP GUARD PADA LAYAR INI (DILARANG KERAS DIULANG!):',
+        ...params.blockedOnCurrentScreen
+      );
+    }
+
+    if (params.loopIntervention) {
+      sections.push(
+        '',
+        `!!! INTERVENSI LOOP GUARD WAJIB !!!\n${params.loopIntervention}\nWAJIB pilih strategi yang BERBEDA TOTAL dari aksi yang diblokir!`
+      );
+    }
+
+    sections.push(
       '',
       'JENDELA WINDOWS YANG SEDANG TERBUKA:',
       winSummary,
       '',
-      'ELEMEN UI TERDETEKSI PADA TARGET (koordinat pusat 0..1000):',
+      'ELEMEN UI TERDETEKSI (utamakan element_id + x,y):',
       uiSummary,
       '',
-      'RIWAYAT AKSI SEBELUMNYA:',
-      params.historyText || '(Belum ada aksi sebelumnya.)',
-      params.extraUserNote ? `\nCATATAN TAMBAHAN PENGGUNA: ${params.extraUserNote}` : '',
+      'RIWAYAT LANGKAH TERBARU (Rolling Context + Post-Action Verification):',
+      params.historyText || '(Belum ada aksi sebelumnya.)'
+    );
+
+    if (params.extraUserNote) {
+      sections.push('', `CATATAN TAMBAHAN PENGGUNA: ${params.extraUserNote}`);
+    }
+
+    sections.push(
       '',
-      'Lihat screenshot terlampir dan kembalikan HANYA JSON aksi berikutnya.',
-    ].join('\n');
+      'Evaluasi apakah langkah sebelumnya mengubah layar, lalu kembalikan HANYA SATU objek JSON aksi berikutnya (isi thought, subgoal, reflection, strategy, action, dan lesson_learned jika ada trik baru).'
+    );
+
+    const userPrompt = sections.join('\n');
 
     if (provider === 'gemini') {
       const apiKey = this.secrets.geminiApiKey;
@@ -835,7 +1001,7 @@ export class CursorAgentManager {
           schema: ACTION_JSON_SCHEMA,
         },
         generation_config: {
-          temperature: 0.2,
+          temperature: params.loopIntervention ? 0.35 : 0.2,
         },
         store: false,
       });
@@ -864,8 +1030,8 @@ export class CursorAgentManager {
     const buildBody = (withJsonFormat: boolean) =>
       JSON.stringify({
         model,
-        temperature: 0.2,
-        max_tokens: 512,
+        temperature: params.loopIntervention ? 0.35 : 0.2,
+        max_tokens: 640,
         ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}),
         messages: [
           { role: 'system', content: SYSTEM_INSTRUCTION },
@@ -917,12 +1083,20 @@ export class CursorAgentManager {
     return parseAgentActionJson(rawText);
   }
 
-  private compressPngBase64ToJpeg(pngBase64: string): { jpegBase64: string; thumbnailDataUrl: string } {
+  private compressPngBase64ToJpeg(
+    pngBase64: string,
+    contextTag: string
+  ): {
+    jpegBase64: string;
+    thumbnailDataUrl: string;
+    visualFingerprint: VisualFingerprint;
+  } {
     const img = nativeImage.createFromBuffer(Buffer.from(pngBase64, 'base64'));
     if (img.isEmpty()) {
       return {
         jpegBase64: pngBase64,
         thumbnailDataUrl: `data:image/png;base64,${pngBase64}`,
+        visualFingerprint: computeFallbackVisualFingerprint(pngBase64, contextTag),
       };
     }
     const size = img.getSize();
@@ -932,9 +1106,21 @@ export class CursorAgentManager {
         : img;
     const jpegBuf = resized.toJPEG(78);
     const thumb = img.resize({ width: 320, quality: 'good' }).toJPEG(62);
+    let visualFingerprint: VisualFingerprint;
+    try {
+      const small = img.resize({ width: 16, height: 16, quality: 'good' });
+      const bitmap = typeof small.toBitmap === 'function' ? small.toBitmap() : null;
+      visualFingerprint =
+        bitmap && bitmap.length >= 256 * 4
+          ? computeVisualFingerprintFromBitmap(bitmap, contextTag)
+          : computeFallbackVisualFingerprint(jpegBuf.toString('base64'), contextTag);
+    } catch {
+      visualFingerprint = computeFallbackVisualFingerprint(jpegBuf.toString('base64'), contextTag);
+    }
     return {
       jpegBase64: jpegBuf.toString('base64'),
       thumbnailDataUrl: `data:image/jpeg;base64,${thumb.toString('base64')}`,
+      visualFingerprint,
     };
   }
 
@@ -993,9 +1179,12 @@ export class CursorAgentManager {
   }
 
   private async observeTarget(target: ActiveTarget): Promise<ObservationSnapshot> {
-    const openWindows = await this.host.controller
-      .listWindows({ includeThumbnails: false })
-      .catch(() => []);
+    const [openWindows, fgWin] = await Promise.all([
+      this.host.controller.listWindows({ includeThumbnails: false }).catch(() => []),
+      typeof this.host.controller.getForegroundWindow === 'function'
+        ? this.host.controller.getForegroundWindow().catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
     if (target.kind === 'window' && target.hwnd) {
       const liveWin = openWindows.find((w) => w.hwnd === target.hwnd);
@@ -1009,12 +1198,16 @@ export class CursorAgentManager {
           this.host.controller.inspectUiElements(target.hwnd, 90),
         ]);
         if (pngBase64) {
-          const { jpegBase64, thumbnailDataUrl } = this.compressPngBase64ToJpeg(pngBase64);
+          const activeAppContext = `${liveWin.processName || 'App'} — ${liveWin.title}`;
+          const { jpegBase64, thumbnailDataUrl, visualFingerprint } =
+            this.compressPngBase64ToJpeg(pngBase64, activeAppContext);
           return {
             jpegBase64,
             thumbnailDataUrl,
-            targetLabel: `${liveWin.processName || 'App'} — ${liveWin.title}`,
+            targetLabel: activeAppContext,
             targetKind: 'window',
+            activeAppContext,
+            visualFingerprint,
             uiElements,
             openWindows,
           };
@@ -1031,11 +1224,25 @@ export class CursorAgentManager {
           const resized = size.width > 1280 ? image.resize({ width: 1280, quality: 'good' }) : image;
           const jpegBase64 = resized.toJPEG(78).toString('base64');
           const thumb = image.resize({ width: 320, quality: 'good' }).toJPEG(62).toString('base64');
+          const activeAppContext = `Tab Web: ${wc.getTitle() || wc.getURL()}`;
+          let visualFingerprint: VisualFingerprint;
+          try {
+            const small = image.resize({ width: 16, height: 16, quality: 'good' });
+            const bitmap = typeof small.toBitmap === 'function' ? small.toBitmap() : null;
+            visualFingerprint =
+              bitmap && bitmap.length >= 256 * 4
+                ? computeVisualFingerprintFromBitmap(bitmap, activeAppContext)
+                : computeFallbackVisualFingerprint(jpegBase64, activeAppContext);
+          } catch {
+            visualFingerprint = computeFallbackVisualFingerprint(jpegBase64, activeAppContext);
+          }
           return {
             jpegBase64,
             thumbnailDataUrl: `data:image/jpeg;base64,${thumb}`,
-            targetLabel: `Tab Web: ${wc.getTitle() || wc.getURL()}`,
+            targetLabel: activeAppContext,
             targetKind: 'webcontents',
+            activeAppContext,
+            visualFingerprint,
             uiElements: [],
             openWindows,
           };
@@ -1043,7 +1250,7 @@ export class CursorAgentManager {
       }
     }
 
-    // Fallback or explicit full screen capture
+    // Full screen capture + active foreground window UIA projection (Tier 0 Sensory State)
     let screenPng: string | null = null;
     await this.host.beforeScreenCapture?.();
     try {
@@ -1052,15 +1259,53 @@ export class CursorAgentManager {
       this.host.afterScreenCapture?.();
     }
     if (!screenPng) {
-      throw new Error('Tidak dapat mengambil tangkapan layar target. Pastikan jendela tidak diminimize atau izin tangkapan layar aktif.');
+      throw new Error(
+        'Tidak dapat mengambil tangkapan layar target. Pastikan jendela tidak diminimize atau izin tangkapan layar aktif.'
+      );
     }
-    const { jpegBase64, thumbnailDataUrl } = this.compressPngBase64ToJpeg(screenPng);
+
+    const activeWin =
+      fgWin && fgWin.pid !== process.pid && fgWin.bounds.width >= 80 && fgWin.bounds.height >= 60
+        ? fgWin
+        : null;
+
+    let projectedUi: DesktopUiElementInfo[] = [];
+    if (activeWin && typeof this.host.controller.inspectUiElements === 'function') {
+      const rawUi = await this.host.controller.inspectUiElements(activeWin.hwnd, 75).catch(() => []);
+      const sw = Math.max(1, activeWin.screenWidth);
+      const sh = Math.max(1, activeWin.screenHeight);
+      const b = activeWin.bounds;
+      projectedUi = rawUi
+        .map((el) => {
+          const sx = (b.x + el.normX * b.width) / sw;
+          const sy = (b.y + el.normY * b.height) / sh;
+          const sxw = (el.normW * b.width) / sw;
+          const syh = (el.normH * b.height) / sh;
+          return {
+            ...el,
+            normX: Math.max(0, Math.min(1, sx)),
+            normY: Math.max(0, Math.min(1, sy)),
+            normW: Math.max(0.005, Math.min(1, sxw)),
+            normH: Math.max(0.005, Math.min(1, syh)),
+          };
+        })
+        .filter((el) => el.normX < 0.995 && el.normY < 0.995);
+    }
+
+    const activeAppContext = activeWin
+      ? `${activeWin.processName || 'Windows'} — ${activeWin.title || 'Aktif'}`
+      : 'Layar Penuh Windows';
+
+    const { jpegBase64, thumbnailDataUrl, visualFingerprint } =
+      this.compressPngBase64ToJpeg(screenPng, activeAppContext);
     return {
       jpegBase64,
       thumbnailDataUrl,
-      targetLabel: 'Layar Penuh Windows',
+      targetLabel: activeWin ? `Layar Penuh (${activeWin.processName || activeWin.title})` : 'Layar Penuh Windows',
       targetKind: 'screen',
-      uiElements: [],
+      activeAppContext,
+      visualFingerprint,
+      uiElements: projectedUi,
       openWindows,
     };
   }
@@ -1363,15 +1608,62 @@ export class CursorAgentManager {
     return { ok: true, runId };
   }
 
+  private resolveElementIdCoordinates(
+    action: CursorAgentAction,
+    uiElements: DesktopUiElementInfo[]
+  ): CursorAgentAction {
+    if (!action.element_id || uiElements.length === 0) {
+      return action;
+    }
+    const targetEl = uiElements.find(
+      (el) => el.id.toLowerCase() === action.element_id!.toLowerCase()
+    );
+    if (!targetEl) {
+      return action;
+    }
+    const cx = clamp1000((targetEl.normX + targetEl.normW / 2) * 1000);
+    const cy = clamp1000((targetEl.normY + targetEl.normH / 2) * 1000);
+    return {
+      ...action,
+      x: cx,
+      y: cy,
+    };
+  }
+
+  private syncWorkingMemoryToState(wm: WorkingMemoryState, hintsCount: number): void {
+    this.state.currentSubgoal = wm.currentSubgoal;
+    this.state.completedMilestones = [...wm.completedMilestones];
+    this.state.crossAppVars = { ...wm.crossAppVars };
+    this.state.loopGuardWarnings = wm.loopGuardWarnings;
+    this.state.activeMemoryHintsCount = hintsCount;
+  }
+
   private async runLoop(
     runId: string,
     request: CursorAgentRunRequest,
     signal: AbortSignal
   ): Promise<void> {
     let extraUserNote = '';
+    const wm = createWorkingMemory(runId);
+    const memParams = this.memory.getParameters();
+
+    let prevObservation: ObservationSnapshot | null = null;
+    let prevStepEntry: CursorAgentStepLog | null = null;
+    let prevAction: CursorAgentAction | null = null;
+    let lastRetrievedApp = '';
+    let retrievedMemory: RetrievedMemoryContext = {
+      skills: [],
+      episodes: [],
+      degradedWarnings: [],
+      promptBlock: '',
+      totalHints: 0,
+    };
+    let lastBlockedTrigger = '';
+
     try {
       let target = await this.resolveInitialTarget(request);
       this.state.currentTargetLabel = target.label;
+      this.syncWorkingMemoryToState(wm, 0);
       this.emitState();
 
       for (let step = 1; step <= this.config.maxSteps; step += 1) {
@@ -1380,32 +1672,201 @@ export class CursorAgentManager {
         }
 
         const observation = await this.observeTarget(target);
+
+        // ── Post-Action Verification for previous step (MEMORY.md Law #4) ──
+        if (prevObservation && prevStepEntry && prevAction && prevStepEntry.status === 'executed') {
+          const visualDiff = computeVisualDiff(
+            prevObservation.visualFingerprint,
+            observation.visualFingerprint,
+            memParams.visualChangeThresholdPct
+          );
+          const appChanged =
+            prevObservation.activeAppContext.toLowerCase() !==
+            observation.activeAppContext.toLowerCase();
+          const uiCountChanged =
+            Math.abs(prevObservation.uiElements.length - observation.uiElements.length) >= 3;
+          const stateChanged =
+            visualDiff.changed ||
+            appChanged ||
+            uiCountChanged ||
+            prevAction.action === 'type_text' ||
+            prevAction.action === 'wait';
+
+          prevStepEntry.stateChanged = stateChanged;
+          prevStepEntry.visualDiffPct = visualDiff.diffPct;
+          const hadStuckBefore = wm.noChangeStreak > 0;
+
+          recordLoopGuardOutcome(
+            wm,
+            prevObservation.visualFingerprint.digest,
+            prevObservation.activeAppContext,
+            prevAction,
+            prevStepEntry.summary,
+            stateChanged,
+            visualDiff.diffPct
+          );
+
+          const verifyBadge = stateChanged
+            ? `[TERVERIFIKASI: berubah Δ${visualDiff.diffPct}%]`
+            : `[PERINGATAN: layar TIDAK BERUBAH Δ${visualDiff.diffPct}% — DILARANG ulang klik sama!]`;
+          prevStepEntry.resultNote = prevStepEntry.resultNote
+            ? `${prevStepEntry.resultNote} ${verifyBadge}`
+            : verifyBadge;
+
+          // If the agent was stuck and THIS new strategy actually changed the screen -> record Tier 2 Recovery Episode!
+          if (hadStuckBefore && stateChanged) {
+            void this.memory.recordEpisode({
+              appContext: prevObservation.activeAppContext,
+              intent: request.prompt,
+              triggerEvent: lastBlockedTrigger || 'Aksi sebelumnya tidak mengubah layar',
+              rootCause: prevAction.reflection || 'Koordinat klik sebelumnya tidak merespons',
+              verifiedResolution: `${prevStepEntry.summary} (${prevAction.strategy || 'recovery'})`,
+              verificationProof: `Layar berubah Δ${visualDiff.diffPct}% -> ${observation.activeAppContext}`,
+            });
+            lastBlockedTrigger = '';
+          }
+        }
+
+        // ── Pre-Action Retrieval (MEMORY.md §9.1) when app changes or stuck ──
+        if (
+          step === 1 ||
+          observation.activeAppContext !== lastRetrievedApp ||
+          wm.noChangeStreak >= 1
+        ) {
+          retrievedMemory = this.memory.retrieveForContext({
+            appContext: observation.activeAppContext,
+            intent: request.prompt,
+            errorHint:
+              wm.noChangeStreak >= 1
+                ? `layar tidak berubah setelah ${prevStepEntry?.summary ?? 'aksi'}`
+                : undefined,
+            topK: 3,
+          });
+          lastRetrievedApp = observation.activeAppContext;
+          for (const sk of retrievedMemory.skills) {
+            wm.appliedSkillIds.add(sk.id);
+          }
+        }
+
         this.state.currentTargetLabel = observation.targetLabel;
         this.state.stepCount = step;
+        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
         this.emitState();
 
+        // ── Rolling Context Window (MEMORY.md §4.3) ──
+        const rollingWindow = Math.max(4, memParams.rollingContextSteps);
         const recentHistory = this.state.steps
-          .slice(-8)
-          .map(
-            (s) =>
-              `${s.step}. ${s.summary} [${s.status}]${s.resultNote ? ` -> ${s.resultNote}` : ''}`
-          )
+          .slice(-rollingWindow)
+          .map((s) => {
+            const refl = s.reflection ? ` | Refleksi: ${s.reflection}` : '';
+            return `${s.step}. [${s.strategy ?? 'gui'}] ${s.summary} [${s.status}]${
+              s.resultNote ? ` -> ${s.resultNote}` : ''
+            }${refl}`;
+          })
           .join('\n');
 
-        const proposed = await this.requestNextActionFromModel({
-          prompt: request.prompt,
-          step,
-          maxSteps: this.config.maxSteps,
-          observation,
-          historyText: recentHistory,
-          extraUserNote: extraUserNote || undefined,
-          signal,
-        });
-        extraUserNote = '';
+        const digestBlockedMap = wm.blockedByDigest.get(observation.visualFingerprint.digest);
+        const blockedOnCurrentScreen = digestBlockedMap
+          ? Array.from(digestBlockedMap.values()).map((b) => `- ${b.summary} (${b.reason})`)
+          : [];
 
-        if (signal.aborted || this.activeRunId !== runId) {
-          return;
+        // ── Hard Anti-Repeat Intercept & Forced Strategy Pivot (MEMORY.md §4.4) ──
+        let proposed: CursorAgentAction | null = null;
+        let loopIntervention: string | undefined;
+        let loopGuarded = false;
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const rawProposed = await this.requestNextActionFromModel({
+            prompt: request.prompt,
+            step,
+            maxSteps: this.config.maxSteps,
+            observation,
+            historyText: recentHistory,
+            workingMemory: wm,
+            retrievedMemory,
+            blockedOnCurrentScreen,
+            loopIntervention,
+            extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
+            signal,
+          });
+
+          if (signal.aborted || this.activeRunId !== runId) {
+            return;
+          }
+
+          const resolved = this.resolveElementIdCoordinates(rawProposed, observation.uiElements);
+          const guard = evaluateLoopGuard(
+            wm,
+            memParams,
+            observation.visualFingerprint.digest,
+            observation.activeAppContext,
+            resolved
+          );
+
+          if (guard.allowed) {
+            proposed = resolved;
+            break;
+          }
+
+          // Blocked! Prevent repeat click and force a genuinely different strategy!
+          loopGuarded = true;
+          wm.loopGuardWarnings += 1;
+          lastBlockedTrigger = guard.reason ?? formatActionSummary(resolved);
+          this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
+          this.emitState();
+
+          if (guard.shouldEscalateHitl || attempt === 2) {
+            proposed = {
+              thought: `Loop Guard mendeteksi pengulangan tanpa perubahan layar: ${guard.reason}`,
+              reflection:
+                'Beberapa strategi berbeda pada layar yang sama belum menghasilkan perubahan state. Meminta arahan pengguna (HITL Gate).',
+              strategy: 'hitl',
+              action: 'ask_user',
+              message: `Saya mencegah klik berulang karena layar tidak berubah (${guard.reason}). Apa yang sebaiknya saya lakukan selanjutnya?`,
+            };
+            break;
+          }
+
+          loopIntervention = `${guard.reason}\nAksi yang baru kamu usulkan ("${formatActionSummary(
+            resolved
+          )}") DITOLAK oleh Loop Guard sebelum dieksekusi! Jangan klik koordinat itu lagi — coba pintasan keyboard (Ctrl+L / Ctrl+Tab / Escape / Enter), switch_window, open_url, element_id berbeda, atau ask_user.`;
         }
+
+        extraUserNote = '';
+        if (!proposed) {
+          throw new Error('Model tidak menghasilkan aksi yang valid setelah intervensi Loop Guard.');
+        }
+
+        // ── Update Tier 1 Working Memory from model cognition ──
+        if (proposed.subgoal) {
+          wm.currentSubgoal = proposed.subgoal;
+        }
+        if (
+          proposed.milestone_completed &&
+          !wm.completedMilestones.includes(proposed.milestone_completed)
+        ) {
+          wm.completedMilestones.push(proposed.milestone_completed);
+          if (wm.completedMilestones.length > 12) {
+            wm.completedMilestones = wm.completedMilestones.slice(-12);
+          }
+        }
+        if (proposed.remember_key && proposed.remember_value) {
+          const safeVal = scrubSensitiveText(proposed.remember_value);
+          if (safeVal && !safeVal.includes('[REDACTED')) {
+            wm.crossAppVars[proposed.remember_key] = safeVal;
+          }
+        }
+        if (proposed.lesson_learned) {
+          void this.memory.recordProceduralSkill({
+            appContext: observation.activeAppContext,
+            intent: wm.currentSubgoal || request.prompt,
+            strategy: proposed.strategy || 'adaptive',
+            procedureSummary: formatActionSummary(proposed),
+            lesson: proposed.lesson_learned,
+            succeeded: true,
+          });
+        }
+        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
 
         const summary = formatActionSummary(proposed);
         const stepEntry: CursorAgentStepLog = {
@@ -1418,12 +1879,33 @@ export class CursorAgentManager {
           status: proposed.action === 'done' ? 'done' : 'pending',
           targetLabel: observation.targetLabel,
           thumbnailDataUrl: observation.thumbnailDataUrl,
+          loopGuarded,
+          subgoal: proposed.subgoal,
+          reflection: proposed.reflection,
+          strategy: proposed.strategy,
         };
         this.state.steps = [...this.state.steps, stepEntry];
         this.emitState();
 
         if (proposed.action === 'done') {
           this.state.finalMessage = proposed.message || proposed.thought || 'Tugas selesai.';
+          // Selective Write Gate: record verified successful procedure into Tier 3 Memory
+          const verifiedTrail = this.state.steps
+            .filter((s) => s.status === 'executed' && s.stateChanged !== false)
+            .slice(-6)
+            .map((s) => s.summary)
+            .join(' -> ');
+          if (verifiedTrail) {
+            await this.memory.recordProceduralSkill({
+              appContext: observation.activeAppContext,
+              intent: request.prompt,
+              strategy: proposed.strategy || 'verified_flow',
+              procedureSummary: verifiedTrail,
+              lesson: proposed.lesson_learned || proposed.message || 'Prosedur terverifikasi selesai.',
+              succeeded: true,
+            });
+          }
+          await this.memory.recordSkillFeedback(wm.appliedSkillIds, true);
           this.activeRunId = null;
           this.unregisterEmergencyShortcut();
           this.setStatus('completed');
@@ -1451,7 +1933,23 @@ export class CursorAgentManager {
             ? `Jawaban pengguna: ${decision.userReply}`
             : 'Disetujui pengguna.';
           extraUserNote = decision.userReply || 'Pengguna menyetujui untuk melanjutkan.';
+          // Record human correction as a high-value Tier 2 episode (MEMORY.md §9.2)
+          if (decision.userReply) {
+            void this.memory.recordEpisode({
+              appContext: observation.activeAppContext,
+              intent: request.prompt,
+              triggerEvent: proposed.message || 'Membutuhkan arahan pengguna',
+              rootCause: 'Koreksi / arahan langsung dari pengguna (HITL)',
+              verifiedResolution: decision.userReply,
+              verificationProof: 'Konfirmasi langsung pengguna',
+            });
+          }
+          wm.noChangeStreak = 0;
+          wm.strategyFailureCount = 0;
           this.setStatus('running');
+          prevObservation = observation;
+          prevStepEntry = stepEntry;
+          prevAction = proposed;
           continue;
         }
 
@@ -1486,10 +1984,21 @@ export class CursorAgentManager {
         stepEntry.resultNote = execResult.note;
         this.emitState();
 
-        await sleep(this.config.stepDelayMs, signal);
+        prevObservation = observation;
+        prevStepEntry = stepEntry;
+        prevAction = proposed;
+
+        // Enforce minimum render-settle delay after clicks/keys/switches so the next screenshot
+        // does not capture a stale pre-animation frame and trigger repeat clicks.
+        const settleDelayMs =
+          proposed.action === 'wait'
+            ? this.config.stepDelayMs
+            : Math.max(this.config.stepDelayMs, 240);
+        await sleep(settleDelayMs, signal);
       }
 
       if (!signal.aborted && this.activeRunId === runId) {
+        await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
         this.activeRunId = null;
         this.unregisterEmergencyShortcut();
         this.state.finalMessage = `Mencapai batas maksimum ${this.config.maxSteps} langkah.`;
@@ -1499,6 +2008,7 @@ export class CursorAgentManager {
       if (signal.aborted || this.activeRunId !== runId) {
         return;
       }
+      await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
       const message = error instanceof Error ? error.message : 'Terjadi kesalahan pada Agen Kursor.';
       const last = this.state.steps[this.state.steps.length - 1];
       if (last && last.status === 'pending') {

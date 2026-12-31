@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   AlertCircle,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   Eye,
@@ -13,13 +14,17 @@ import {
   MousePointerClick,
   Play,
   RefreshCw,
+  RotateCcw,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  AgentMemorySnapshot,
   CursorAgentConfigPublic,
   CursorAgentProvider,
   CursorAgentTargetMode,
@@ -29,16 +34,23 @@ import { useBrowserStore } from '../store/useBrowserStore';
 import {
   abortCursorAgentRun,
   DEFAULT_WEB_AGENT_CONFIG,
+  DEFAULT_WEB_MEMORY_SNAPSHOT,
+  fetchAgentMemorySnapshot,
   fetchCursorAgentConfig,
   fetchCursorAgentState,
   fetchOpenDesktopWindows,
   isElectronRuntime,
   launchCursorAgentRun,
+  removeAgentMemoryItem,
   resetCursorAgentHistory,
+  restoreDefaultAgentMemoryMarkdown,
+  runAgentMemoryConsolidation,
   runWindowControl,
   sendCursorAgentApproval,
   testCursorAgentProvider,
+  updateAgentMemoryMarkdown,
   updateCursorAgentConfig,
+  wipeAgentLearnedMemory,
 } from '../utils/runtime';
 
 const GEMINI_MODEL_PRESETS = [
@@ -80,8 +92,14 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     [floating, tabs, activeTabId]
   );
 
-  const [subTab, setSubTab] = useState<'run' | 'config'>('run');
+  const [subTab, setSubTab] = useState<'run' | 'memory' | 'config'>('run');
   const [config, setConfig] = useState<CursorAgentConfigPublic>(DEFAULT_WEB_AGENT_CONFIG);
+  const [memorySnapshot, setMemorySnapshot] = useState<AgentMemorySnapshot>(
+    DEFAULT_WEB_MEMORY_SNAPSHOT
+  );
+  const [memoryMdDraft, setMemoryMdDraft] = useState('');
+  const [savingMemory, setSavingMemory] = useState(false);
+  const [consolidatingMemory, setConsolidatingMemory] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [targetMode, setTargetMode] = useState<CursorAgentTargetMode>('auto');
   const [targetHwnd, setTargetHwnd] = useState('');
@@ -128,6 +146,12 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     setKeepHostVisible(cfg.keepHostVisible);
   };
 
+  const hydrateMemory = async () => {
+    const snap = await fetchAgentMemorySnapshot().catch(() => DEFAULT_WEB_MEMORY_SNAPSHOT);
+    setMemorySnapshot(snap);
+    setMemoryMdDraft(snap.memoryMarkdown);
+  };
+
   const refreshWindows = async () => {
     if (!isElectron) return;
     setLoadingWindows(true);
@@ -138,6 +162,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
 
   useEffect(() => {
     void hydrateConfig();
+    void hydrateMemory();
     void fetchCursorAgentState()
       .then((st) => setCursorAgentState(st))
       .catch(() => undefined);
@@ -145,8 +170,64 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   }, []);
 
   useEffect(() => {
+    if (agentState.status === 'completed' || agentState.status === 'error' || agentState.status === 'stopped') {
+      void hydrateMemory();
+    }
+  }, [agentState.status]);
+
+  useEffect(() => {
     timelineEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [agentState.steps.length, agentState.status]);
+
+  const handleSaveMemoryMd = async () => {
+    setSavingMemory(true);
+    const res = await updateAgentMemoryMarkdown(memoryMdDraft);
+    setSavingMemory(false);
+    if (res.ok && res.snapshot) {
+      setMemorySnapshot(res.snapshot);
+      setMemoryMdDraft(res.snapshot.memoryMarkdown);
+      pushToast('Doktrin MEMORY.md berhasil diperbarui & parameter diterapkan.', 'success');
+    } else {
+      pushToast(res.error ?? 'Gagal menyimpan MEMORY.md.', 'error');
+    }
+  };
+
+  const handleResetMemoryMd = async () => {
+    const res = await restoreDefaultAgentMemoryMarkdown();
+    if (res.ok && res.snapshot) {
+      setMemorySnapshot(res.snapshot);
+      setMemoryMdDraft(res.snapshot.memoryMarkdown);
+      pushToast('MEMORY.md dikembalikan ke bawaan Enterprise 6-Tier.', 'info');
+    }
+  };
+
+  const handleDeleteMemoryItem = async (kind: 'skill' | 'episode', id: string) => {
+    const res = await removeAgentMemoryItem({ kind, id });
+    if (res.ok && res.snapshot) {
+      setMemorySnapshot(res.snapshot);
+    }
+  };
+
+  const handleConsolidateMemory = async () => {
+    setConsolidatingMemory(true);
+    const res = await runAgentMemoryConsolidation();
+    setConsolidatingMemory(false);
+    if (res.ok && res.snapshot) {
+      setMemorySnapshot(res.snapshot);
+      pushToast(
+        `Konsolidasi selesai: ${res.promoted} skill dipromosikan, ${res.decayed} skill usang ditandai.`,
+        'success'
+      );
+    }
+  };
+
+  const handleClearLearnedMemory = async () => {
+    const res = await wipeAgentLearnedMemory();
+    if (res.ok && res.snapshot) {
+      setMemorySnapshot(res.snapshot);
+      pushToast('Seluruh skill & episode terpelajari telah dibersihkan.', 'info');
+    }
+  };
 
   const activeProviderReady =
     config.provider === 'gemini'
@@ -378,26 +459,46 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
         <button
           type="button"
           onClick={() => setSubTab('run')}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1.5 rounded-[7px] px-2.5 py-1.5 text-[12px] font-medium ${
+          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
             subTab === 'run'
               ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
               : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
           }`}
         >
           <MousePointerClick className="h-3.5 w-3.5" />
-          <span>Perintah Agen</span>
+          <span>Perintah</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('memory');
+            void hydrateMemory();
+          }}
+          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
+            subTab === 'memory'
+              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
+              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+          }`}
+        >
+          <Brain className="h-3.5 w-3.5" />
+          <span>Memori</span>
+          {memorySnapshot.skills.length + memorySnapshot.episodes.length > 0 ? (
+            <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-[var(--accent)]">
+              {memorySnapshot.skills.length + memorySnapshot.episodes.length}
+            </span>
+          ) : null}
         </button>
         <button
           type="button"
           onClick={() => setSubTab('config')}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1.5 rounded-[7px] px-2.5 py-1.5 text-[12px] font-medium ${
+          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
             subTab === 'config'
               ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
               : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
           }`}
         >
           <KeyRound className="h-3.5 w-3.5" />
-          <span>Pengaturan API</span>
+          <span>API</span>
           {!activeProviderReady ? (
             <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
           ) : null}
@@ -598,24 +699,45 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
             ) : (
               <>
                 {agentState.prompt ? (
-                  <div className="flex items-start justify-between gap-2 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
-                    <div className="min-w-0">
-                      <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
-                        Perintah Aktif · {agentState.currentTargetLabel}
+                  <div className="flex flex-col gap-1.5 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                          Perintah Aktif · {agentState.currentTargetLabel}
+                        </div>
+                        <p className="mt-0.5 text-[12px] leading-[1.45] text-[var(--fg-primary)]">
+                          {agentState.prompt}
+                        </p>
                       </div>
-                      <p className="mt-0.5 text-[12px] leading-[1.45] text-[var(--fg-primary)]">
-                        {agentState.prompt}
-                      </p>
+                      {!isRunning ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearLog()}
+                          title="Bersihkan riwayat langkah"
+                          className="fm-transition flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : null}
                     </div>
-                    {!isRunning ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleClearLog()}
-                        title="Bersihkan riwayat langkah"
-                        className="fm-transition flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                    {agentState.currentSubgoal ? (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-medium text-[var(--accent)]">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          <span>{agentState.currentSubgoal}</span>
+                        </span>
+                        {(agentState.activeMemoryHintsCount ?? 0) > 0 ? (
+                          <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                            Memori: {agentState.activeMemoryHintsCount}
+                          </span>
+                        ) : null}
+                        {(agentState.loopGuardWarnings ?? 0) > 0 ? (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                            <ShieldCheck className="h-2.5 w-2.5" />
+                            Loop Guard: {agentState.loopGuardWarnings}x
+                          </span>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 ) : null}
@@ -629,19 +751,43 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                       <span className="font-mono text-[10.5px] font-semibold text-[var(--accent)]">
                         Langkah #{step.step} · {step.summary}
                       </span>
-                      <span className="text-[10px] text-[var(--fg-muted)]">
-                        {step.status === 'executed' || step.status === 'done' ? (
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                        ) : step.status === 'error' || step.status === 'rejected' ? (
-                          <AlertCircle className="h-3.5 w-3.5 text-red-500" />
-                        ) : (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                        )}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {step.loopGuarded ? (
+                          <span
+                            title="Loop Guard mencegah repeat klik dan mengalihkan strategi"
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-amber-700 dark:text-amber-300"
+                          >
+                            Pivot
+                          </span>
+                        ) : null}
+                        {step.stateChanged === true ? (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-700 dark:text-emerald-300">
+                            ✓ Δ{step.visualDiffPct ?? 0}%
+                          </span>
+                        ) : step.stateChanged === false ? (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-amber-700 dark:text-amber-300">
+                            ⚠ Tetap
+                          </span>
+                        ) : null}
+                        <span className="text-[10px] text-[var(--fg-muted)]">
+                          {step.status === 'executed' || step.status === 'done' ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                          ) : step.status === 'error' || step.status === 'rejected' ? (
+                            <AlertCircle className="h-3.5 w-3.5 text-red-500" />
+                          ) : (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                          )}
+                        </span>
+                      </div>
                     </div>
                     <p className="mt-1 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
                       {step.thought}
                     </p>
+                    {step.reflection ? (
+                      <p className="mt-1 border-l-2 border-[var(--accent)]/40 pl-2 text-[10.5px] italic leading-[1.4] text-[var(--fg-muted)]">
+                        Refleksi: {step.reflection}
+                      </p>
+                    ) : null}
                     {step.resultNote ? (
                       <div className="mt-1 font-mono text-[10.5px] text-[var(--fg-muted)]">
                         → {step.resultNote}
@@ -733,6 +879,208 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               )}
             </div>
           </form>
+        </div>
+      ) : subTab === 'memory' ? (
+        /* 6-Tier Adaptive Memory Tab */
+        <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3.5">
+          {/* Runtime Parameters extracted from MEMORY.md */}
+          <section className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Brain className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-primary)]">
+                  Algoritma Memori 6-Tier
+                </h3>
+              </div>
+              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                v{memorySnapshot.parameters.schemaVersion} Aktif
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-1.5 font-mono text-[10px] text-[var(--fg-secondary)]">
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                Loop Guard: ≤{memorySnapshot.parameters.maxIdenticalRepeats}x ulang
+              </div>
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                HITL Eskalasi: {memorySnapshot.parameters.maxStrategyFailures}x gagal
+              </div>
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                Delta Visual: ≥{memorySnapshot.parameters.visualChangeThresholdPct}%
+              </div>
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                Promosi Skill: ≥{memorySnapshot.parameters.skillPromotionSuccesses}x sukses
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={consolidatingMemory}
+                onClick={() => void handleConsolidateMemory()}
+                className="fm-transition inline-flex flex-1 items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--fg-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+              >
+                {consolidatingMemory ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                )}
+                <span>Konsolidasi &amp; Promosi</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleClearLearnedMemory()}
+                disabled={
+                  memorySnapshot.skills.length === 0 && memorySnapshot.episodes.length === 0
+                }
+                className="fm-transition inline-flex items-center justify-center gap-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-secondary)] hover:border-red-400 hover:text-red-500 disabled:opacity-40"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Bersihkan</span>
+              </button>
+            </div>
+          </section>
+
+          {/* Tier 3: Learned Procedural Skills */}
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                Tier 3 · Skill Terpelajari ({memorySnapshot.skills.length})
+              </h3>
+            </div>
+            {memorySnapshot.skills.length === 0 ? (
+              <p className="rounded-[8px] border border-dashed border-[var(--border-hairline)] px-3 py-2.5 text-[11px] text-[var(--fg-muted)]">
+                Belum ada skill terpelajari. Setiap tugas yang berhasil atau trik baru akan otomatis
+                disimpan di sini dan dipromosikan ke status <strong>verified</strong>.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {memorySnapshot.skills.slice(0, 12).map((sk) => {
+                  const total = sk.successCount + sk.failCount;
+                  const pct = total > 0 ? Math.round((sk.successCount / total) * 100) : 100;
+                  const badgeCls =
+                    sk.status === 'verified'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : sk.status === 'degraded'
+                      ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                      : 'bg-blue-500/15 text-blue-600 dark:text-blue-300';
+                  return (
+                    <div
+                      key={sk.id}
+                      className="rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${badgeCls}`}>
+                            {sk.status}
+                          </span>
+                          <span className="truncate font-mono text-[10px] text-[var(--fg-muted)]">
+                            {sk.appContext} · {pct}% ({sk.successCount}✓/{sk.failCount}✗)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteMemoryItem('skill', sk.id)}
+                          aria-label="Hapus skill"
+                          className="text-[var(--fg-muted)] hover:text-red-500"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <p className="mt-1 text-[11.5px] font-medium text-[var(--fg-primary)]">
+                        {sk.intent}
+                      </p>
+                      <p className="mt-0.5 font-mono text-[10px] text-[var(--fg-secondary)]">
+                        {sk.procedureSummary}
+                      </p>
+                      {sk.lesson ? (
+                        <p className="mt-1 text-[10.5px] italic text-[var(--fg-muted)]">
+                          Pelajaran: {sk.lesson}
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Tier 2: Episodic Recovery Memory */}
+          <section className="flex flex-col gap-2">
+            <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+              Tier 2 · Episode Pemulihan ({memorySnapshot.episodes.length})
+            </h3>
+            {memorySnapshot.episodes.length === 0 ? (
+              <p className="rounded-[8px] border border-dashed border-[var(--border-hairline)] px-3 py-2.5 text-[11px] text-[var(--fg-muted)]">
+                Saat agen berhasil keluar dari kebuntuan/error atau menerima koreksi dari Anda,
+                solusinya otomatis dicatat agar tidak mengulangi kesalahan yang sama.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {memorySnapshot.episodes.slice(0, 10).map((ep) => (
+                  <div
+                    key={ep.id}
+                    className="rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-[10px] text-[var(--accent)]">
+                        {ep.appContext} · {ep.reinforcementCount}x terbukti
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMemoryItem('episode', ep.id)}
+                        aria-label="Hapus episode"
+                        className="text-[var(--fg-muted)] hover:text-red-500"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--fg-secondary)]">
+                      <strong>Kendala:</strong> {ep.triggerEvent}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[var(--fg-primary)]">
+                      <strong>Solusi:</strong> {ep.verifiedResolution}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Tier 4: Editable MEMORY.md Doctrine */}
+          <section className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-primary)]">
+                Tier 4 · Doktrin Inti MEMORY.md
+              </h3>
+              <button
+                type="button"
+                onClick={() => void handleResetMemoryMd()}
+                title="Kembalikan ke MEMORY.md bawaan"
+                className="fm-transition inline-flex items-center gap-1 text-[10.5px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset Default</span>
+              </button>
+            </div>
+            <textarea
+              aria-label="Editor MEMORY.md"
+              value={memoryMdDraft}
+              onChange={(e) => setMemoryMdDraft(e.target.value)}
+              rows={9}
+              className="w-full resize-y rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 font-mono text-[10.5px] leading-[1.45] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={savingMemory}
+              onClick={() => void handleSaveMemoryMd()}
+              className="fm-transition inline-flex items-center justify-center gap-1.5 rounded-[7px] bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+            >
+              {savingMemory ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Check className="h-3.5 w-3.5" />
+              )}
+              <span>Simpan MEMORY.md</span>
+            </button>
+          </section>
         </div>
       ) : (
         /* API Settings Tab */

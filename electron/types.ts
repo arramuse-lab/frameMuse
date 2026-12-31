@@ -319,6 +319,12 @@ export interface FrameMuseBridge {
     userReply?: string;
   }) => Promise<{ ok: boolean }>;
   clearCursorAgentHistory: () => Promise<{ ok: boolean }>;
+  getAgentMemorySnapshot: () => Promise<AgentMemorySnapshot>;
+  saveAgentMemoryMarkdown: (markdown: string) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
+  resetAgentMemoryMarkdown: () => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
+  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode'; id: string }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }>;
+  consolidateAgentMemory: () => Promise<{ ok: boolean; promoted: number; decayed: number; snapshot?: AgentMemorySnapshot }>;
+  clearAgentLearnedMemory: () => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -363,6 +369,14 @@ export type CursorAgentActionType =
   | 'ask_user'
   | 'done';
 
+export type CursorAgentStrategy =
+  | 'deterministic_shortcut'
+  | 'uia_control'
+  | 'visual_gui'
+  | 'app_switch'
+  | 'recovery'
+  | 'hitl';
+
 export interface CursorAgentAction {
   thought: string;
   action: CursorAgentActionType;
@@ -384,6 +398,21 @@ export interface CursorAgentAction {
   url?: string;
   wait_ms?: number;
   message?: string;
+  /** Optional UIA element id (e.g. "uia-4") for deterministic OS-level coordinate resolution. */
+  element_id?: string;
+  /** Active sub-goal in the Tier 1 Goal Stack. */
+  subgoal?: string;
+  /** Verified milestone just completed (compressed into Tier 1 completed_milestones). */
+  milestone_completed?: string;
+  /** Honest self-reflection on why the previous step worked or failed, and how strategy adapts. */
+  reflection?: string;
+  /** Chosen execution strategy following Deterministic-First doctrine. */
+  strategy?: CursorAgentStrategy;
+  /** Durable heuristic/fix worth promoting through Selective Write Gate into Tier 2/3 memory. */
+  lesson_learned?: string;
+  /** Optional cross-app scratchpad variable key/value (Tier 1 Variable Registry). */
+  remember_key?: string;
+  remember_value?: string;
 }
 
 export interface CursorAgentConfigPublic {
@@ -433,6 +462,15 @@ export interface CursorAgentStepLog {
   resultNote?: string;
   targetLabel?: string;
   thumbnailDataUrl?: string;
+  /** Post-action verification: whether the observed screen/window state actually changed. */
+  stateChanged?: boolean;
+  /** Percentage of visual pixel delta observed after this step (0..100). */
+  visualDiffPct?: number;
+  /** True when Loop & Deadlock Guard intervened or pivoted away from a repeat click. */
+  loopGuarded?: boolean;
+  subgoal?: string;
+  reflection?: string;
+  strategy?: CursorAgentStrategy;
 }
 
 export interface CursorAgentRunRequest {
@@ -461,4 +499,67 @@ export interface CursorAgentStateSnapshot {
   pendingQuestion?: string;
   finalMessage?: string;
   error?: string;
+  /** Tier 1 Working Memory live telemetry */
+  currentSubgoal?: string;
+  completedMilestones?: string[];
+  crossAppVars?: Record<string, string>;
+  loopGuardWarnings?: number;
+  activeMemoryHintsCount?: number;
 }
+
+// ── 6-Tier Adaptive Agent Memory (MEMORY.md Runtime) ────────────────────────
+
+export interface AgentMemoryEpisode {
+  id: string;
+  timestamp: number;
+  lastVerifiedAt: number;
+  appContext: string;
+  intent: string;
+  triggerEvent: string;
+  rootCause: string;
+  verifiedResolution: string;
+  verificationProof: string;
+  successCount: number;
+  failCount: number;
+  reinforcementCount: number;
+}
+
+export type AgentSkillStatus = 'candidate' | 'verified' | 'degraded';
+
+export interface AgentMemorySkill {
+  id: string;
+  appContext: string;
+  intent: string;
+  strategy: string;
+  procedureSummary: string;
+  lesson: string;
+  status: AgentSkillStatus;
+  successCount: number;
+  failCount: number;
+  reinforcementCount: number;
+  createdAt: number;
+  lastVerifiedAt: number;
+}
+
+export interface AgentMemoryParameters {
+  schemaVersion: string;
+  agentArchetype: string;
+  maxIdenticalRepeats: number;
+  maxStrategyFailures: number;
+  rollingContextSteps: number;
+  visualChangeThresholdPct: number;
+  dedupSimilarityThreshold: number;
+  skillPromotionSuccesses: number;
+  circuitBreakerFailRate: number;
+  decayDays: number;
+}
+
+export interface AgentMemorySnapshot {
+  parameters: AgentMemoryParameters;
+  memoryMarkdown: string;
+  skills: AgentMemorySkill[];
+  episodes: AgentMemoryEpisode[];
+  totalRunsLearned: number;
+  lastConsolidatedAt?: number;
+}
+

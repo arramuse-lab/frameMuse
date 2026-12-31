@@ -1,4 +1,5 @@
 import type {
+  AgentMemorySnapshot,
   AnchorRect,
   CursorAgentConfigPublic,
   CursorAgentConfigUpdate,
@@ -390,6 +391,84 @@ export async function resetCursorAgentHistory(): Promise<{ ok: boolean }> {
     return { ok: true };
   }
   return window.frameMuse.clearCursorAgentHistory();
+}
+
+export const DEFAULT_WEB_MEMORY_SNAPSHOT: AgentMemorySnapshot = {
+  parameters: {
+    schemaVersion: '2.0',
+    agentArchetype: 'enterprise_office_worker',
+    maxIdenticalRepeats: 2,
+    maxStrategyFailures: 3,
+    rollingContextSteps: 6,
+    visualChangeThresholdPct: 1.2,
+    dedupSimilarityThreshold: 0.9,
+    skillPromotionSuccesses: 2,
+    circuitBreakerFailRate: 0.25,
+    decayDays: 90,
+  },
+  memoryMarkdown: '',
+  skills: [],
+  episodes: [],
+  totalRunsLearned: 0,
+};
+
+export async function fetchAgentMemorySnapshot(): Promise<AgentMemorySnapshot> {
+  if (!window.frameMuse) {
+    return DEFAULT_WEB_MEMORY_SNAPSHOT;
+  }
+  return window.frameMuse.getAgentMemorySnapshot();
+}
+
+export async function updateAgentMemoryMarkdown(
+  markdown: string
+): Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memori persisten memerlukan aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.saveAgentMemoryMarkdown(markdown);
+}
+
+export async function restoreDefaultAgentMemoryMarkdown(): Promise<{
+  ok: boolean;
+  snapshot?: AgentMemorySnapshot;
+  error?: string;
+}> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memori persisten memerlukan aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.resetAgentMemoryMarkdown();
+}
+
+export async function removeAgentMemoryItem(payload: {
+  kind: 'skill' | 'episode';
+  id: string;
+}): Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }> {
+  if (!window.frameMuse) {
+    return { ok: false };
+  }
+  return window.frameMuse.deleteAgentMemoryItem(payload);
+}
+
+export async function runAgentMemoryConsolidation(): Promise<{
+  ok: boolean;
+  promoted: number;
+  decayed: number;
+  snapshot?: AgentMemorySnapshot;
+}> {
+  if (!window.frameMuse) {
+    return { ok: false, promoted: 0, decayed: 0 };
+  }
+  return window.frameMuse.consolidateAgentMemory();
+}
+
+export async function wipeAgentLearnedMemory(): Promise<{
+  ok: boolean;
+  snapshot?: AgentMemorySnapshot;
+}> {
+  if (!window.frameMuse) {
+    return { ok: false };
+  }
+  return window.frameMuse.clearAgentLearnedMemory();
 }
 
 export function formatBytes(bytes: number): string {
