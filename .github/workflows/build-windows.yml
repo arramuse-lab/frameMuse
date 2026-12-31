@@ -45,6 +45,11 @@ jobs:
             throw "dist/index.html missing"
           }
 
+      - name: Smoke test Win32 PowerShell bridge
+        shell: pwsh
+        run: |
+          node -e "const Module = require('module'); const orig = Module._load; Module._load = function(r) { if (r === 'electron') return { desktopCapturer: { getSources: async () => [] }, dialog: {}, shell: {}, BrowserWindow: class {} }; return orig.apply(this, arguments); }; const { DesktopController } = require('./dist-electron/desktopController.js'); (async () => { const ctrl = new DesktopController(() => null); const res = await ctrl.win32.send('listWindows', { excludePid: process.pid }, 25000); if (!res || !res.ok || !Array.isArray(res.data)) { throw new Error('Unexpected bridge response: ' + JSON.stringify(res)); } console.log('Win32 bridge OK, windows:', res.data.length); ctrl.dispose(); process.exit(0); })().catch((e) => { console.error(e); process.exit(1); });"
+
       - name: Package Windows installers (.exe)
         run: npx electron-builder --win --x64 --publish never
 

@@ -1,6 +1,8 @@
 import { desktopCapturer, dialog, shell, BrowserWindow } from 'electron';
 import { ChildProcess, execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
@@ -42,6 +44,8 @@ interface RawOsWindow {
 // Avoids native C++ addon builds while delivering <5ms window & input control on Windows.
 const WIN32_BRIDGE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
 using System;
@@ -486,6 +490,16 @@ public static class FrameMuseWin32 {
         System.Threading.Thread.Sleep(wasMinimized ? 90 : 20);
         var inputs = new List<INPUT>();
         foreach (char ch in text) {
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                var retDown = new INPUT { type = INPUT_KEYBOARD };
+                retDown.U.ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = 0 };
+                inputs.Add(retDown);
+                var retUp = new INPUT { type = INPUT_KEYBOARD };
+                retUp.U.ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = KEYEVENTF_KEYUP };
+                inputs.Add(retUp);
+                continue;
+            }
             var down = new INPUT { type = INPUT_KEYBOARD };
             down.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE };
             inputs.Add(down);
@@ -633,6 +647,16 @@ public static class FrameMuseWin32 {
         if (string.IsNullOrEmpty(text)) return;
         var inputs = new List<INPUT>();
         foreach (char ch in text) {
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                var retDown = new INPUT { type = INPUT_KEYBOARD };
+                retDown.U.ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = 0 };
+                inputs.Add(retDown);
+                var retUp = new INPUT { type = INPUT_KEYBOARD };
+                retUp.U.ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = KEYEVENTF_KEYUP };
+                inputs.Add(retUp);
+                continue;
+            }
             var down = new INPUT { type = INPUT_KEYBOARD };
             down.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE };
             inputs.Add(down);
@@ -1190,15 +1214,49 @@ class Win32BridgeClient {
     { resolve: (res: Win32CommandResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >();
 
+  private ensureBridgeScriptFile(): string {
+    const scriptHash = createHash('sha256')
+      .update(WIN32_BRIDGE_SCRIPT)
+      .digest('hex')
+      .slice(0, 12);
+    const content = `\uFEFF${WIN32_BRIDGE_SCRIPT}`;
+    const primaryPath = path.join(os.tmpdir(), `framemuse-win32-bridge-${scriptHash}.ps1`);
+    try {
+      if (!existsSync(primaryPath)) {
+        writeFileSync(primaryPath, content, { encoding: 'utf8' });
+      }
+      return primaryPath;
+    } catch {
+      const fallbackPath = path.join(
+        os.tmpdir(),
+        `framemuse-win32-bridge-${scriptHash}-${process.pid}.ps1`
+      );
+      writeFileSync(fallbackPath, content, { encoding: 'utf8' });
+      return fallbackPath;
+    }
+  }
+
   private start(): Promise<void> {
     if (this.readyPromise) {
       return this.readyPromise;
     }
     this.readyPromise = new Promise<void>((resolve, reject) => {
-      const encoded = Buffer.from(WIN32_BRIDGE_SCRIPT, 'utf16le').toString('base64');
+      let scriptPath: string;
+      try {
+        scriptPath = this.ensureBridgeScriptFile();
+      } catch (err) {
+        this.readyPromise = null;
+        reject(
+          new Error(
+            `Gagal menyiapkan skrip Win32 bridge: ${err instanceof Error ? err.message : String(err)}`
+          )
+        );
+        return;
+      }
+
       const proc = spawn(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
         {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
@@ -1207,12 +1265,40 @@ class Win32BridgeClient {
       this.proc = proc;
 
       let isReady = false;
+      let settled = false;
+      let stderrBuf = '';
+
+      const failStart = (err: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(readyTimeout);
+        this.proc = null;
+        this.readyPromise = null;
+        reject(err);
+      };
+
       const readyTimeout = setTimeout(() => {
         if (!isReady) {
           this.dispose();
-          reject(new Error('Win32 bridge timeout saat inisialisasi.'));
+          const detail = stderrBuf.trim() ? ` (${stderrBuf.trim().slice(0, 300)})` : '';
+          failStart(new Error(`Win32 bridge timeout saat inisialisasi.${detail}`));
         }
-      }, 15000);
+      }, 20000);
+
+      proc.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrBuf = `${stderrBuf}${chunk.toString()}`.slice(-2000);
+      });
+
+      proc.once('error', (err) => {
+        for (const [, waiter] of this.pending) {
+          clearTimeout(waiter.timer);
+          waiter.reject(err);
+        }
+        this.pending.clear();
+        failStart(new Error(`Gagal menjalankan PowerShell Win32 bridge: ${err.message}`));
+      });
 
       const rl = readline.createInterface({ input: proc.stdout! });
       rl.on('line', (line) => {
@@ -1224,6 +1310,7 @@ class Win32BridgeClient {
           const msg = JSON.parse(trimmed) as { ready?: boolean } & Win32CommandResponse;
           if (msg.ready && !isReady) {
             isReady = true;
+            settled = true;
             clearTimeout(readyTimeout);
             resolve();
             return;
@@ -1239,7 +1326,7 @@ class Win32BridgeClient {
         }
       });
 
-      proc.once('exit', () => {
+      proc.once('exit', (code) => {
         clearTimeout(readyTimeout);
         for (const [, waiter] of this.pending) {
           clearTimeout(waiter.timer);
@@ -1249,7 +1336,8 @@ class Win32BridgeClient {
         this.proc = null;
         this.readyPromise = null;
         if (!isReady) {
-          reject(new Error('Gagal memulai Win32 bridge PowerShell.'));
+          const detail = stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 300)}` : ` (exit ${code ?? 'unknown'})`;
+          failStart(new Error(`Gagal memulai Win32 bridge PowerShell${detail}`));
         }
       });
     });

@@ -449,7 +449,7 @@ export function CursorAgentPanel() {
                 </div>
               ) : null}
 
-              <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5">
                 <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
                   <input
                     type="checkbox"
@@ -460,8 +460,8 @@ export function CursorAgentPanel() {
                   />
                   <span>Konfirmasi tiap klik/aksi</span>
                 </label>
-                <span className="font-mono text-[10px] text-[var(--fg-muted)]">
-                  Stop darurat: Ctrl+Shift+Esc
+                <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+                  Stop: Ctrl+Shift+Esc
                 </span>
               </div>
             </div>
