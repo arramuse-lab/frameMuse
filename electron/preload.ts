@@ -108,6 +108,9 @@ const bridge: FrameMuseBridge = {
   stopCursorAgentRun: () => ipcRenderer.invoke('fm:agent-stop'),
   respondCursorAgentApproval: (payload: { approved: boolean; userReply?: string }) =>
     ipcRenderer.invoke('fm:agent-approval', payload),
+  museLearning: (change) => ipcRenderer.invoke('fm:learning', change),
+  readMuseMemory: () => ipcRenderer.invoke("fm:memory-read"),
+  saveMuseMemory: (value) => ipcRenderer.invoke("fm:memory-save", value),
   clearCursorAgentHistory: () => ipcRenderer.invoke('fm:agent-clear'),
   getAgentMemorySnapshot: () => ipcRenderer.invoke('fm:agent-memory-get'),
   saveAgentMemoryMarkdown: (markdown: string) =>

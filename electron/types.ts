@@ -318,6 +318,9 @@ export interface FrameMuseBridge {
     approved: boolean;
     userReply?: string;
   }) => Promise<{ ok: boolean }>;
+  museLearning: (change?: LearningChange) => Promise<MuseLearning>;
+  readMuseMemory: () => Promise<MuseMemory>;
+  saveMuseMemory: (value: MuseMemory) => Promise<void>;
   clearCursorAgentHistory: () => Promise<{ ok: boolean }>;
   getAgentMemorySnapshot: () => Promise<AgentMemorySnapshot>;
   saveAgentMemoryMarkdown: (markdown: string) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
@@ -474,6 +477,7 @@ export interface CursorAgentStepLog {
 }
 
 export interface CursorAgentRunRequest {
+  incognito?: boolean;
   prompt: string;
   targetMode: CursorAgentTargetMode;
   targetHwnd?: string;
@@ -563,3 +567,22 @@ export interface AgentMemorySnapshot {
   lastConsolidatedAt?: number;
 }
 
+export interface MuseMemory {
+  enabled: boolean;
+  soul: string;
+  memory: string;
+}
+
+export interface MuseLesson {
+  key: string;
+  field: 'soul' | 'memory';
+  text: string;
+  uses?: number;
+}
+
+export interface MuseLearning {
+  active: boolean;
+  lessons: MuseLesson[];
+}
+
+export type LearningChange = { active: boolean } | { forget: string } | { clear: true };

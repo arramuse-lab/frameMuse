@@ -1,3 +1,5 @@
+import { analyzeMessage, learnedContext, localModel, MuseLearner } from './museLearning';
+import { memoryContext, readMemory } from './museMemory';
 import {
   app,
   BrowserWindow,
@@ -81,6 +83,7 @@ interface CursorAgentHost {
 
 interface ActiveTarget {
   kind: 'window' | 'screen' | 'webcontents';
+  processName?: string;
   hwnd?: string;
   webContentsId?: number;
   label: string;
@@ -453,6 +456,7 @@ export class CursorAgentManager {
   };
   private initialized = false;
 
+  readonly learner = new MuseLearner(() => app.getPath('userData'));
   private activeRunId: string | null = null;
   private abortController: AbortController | null = null;
   private pendingDecisionResolver:
@@ -585,6 +589,9 @@ export class CursorAgentManager {
     patch: CursorAgentConfigUpdate
   ): Promise<{ ok: boolean; config?: CursorAgentConfigPublic; error?: string }> {
     await this.init();
+    if (this.activeRunId && (patch.provider || patch.customBaseUrl || patch.customModel)) {
+      return { ok: false, error: 'Tunggu tugas selesai sebelum mengganti penyedia AI.' };
+    }
     try {
       if (
         patch.provider === 'gemini' ||
@@ -873,6 +880,7 @@ export class CursorAgentManager {
     step: number;
     maxSteps: number;
     observation: ObservationSnapshot;
+    context: string;
     historyText: string;
     workingMemory: WorkingMemoryState;
     retrievedMemory: RetrievedMemoryContext;
@@ -925,7 +933,11 @@ export class CursorAgentManager {
       );
     }
 
+    const localCtx =
+      params.context && localModel(provider, this.config.customBaseUrl) ? params.context.trim() : '';
+
     const sections: string[] = [
+      ...(localCtx ? [localCtx, ''] : []),
       `PERINTAH PENGGUNA: ${params.prompt}`,
       `LANGKAH: ${params.step} dari ${params.maxSteps}`,
       `TARGET AKTIF: ${params.observation.targetLabel} (mode: ${params.observation.targetKind})`,
@@ -1054,6 +1066,7 @@ export class CursorAgentManager {
     let res = await fetch(endpoint, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: buildBody(true),
       signal: params.signal,
     });
@@ -1063,6 +1076,7 @@ export class CursorAgentManager {
       res = await fetch(endpoint, {
         method: 'POST',
         headers,
+        redirect: 'error',
         body: buildBody(false),
         signal: params.signal,
       });
@@ -1439,6 +1453,7 @@ export class CursorAgentManager {
         const nextTarget: ActiveTarget = {
           kind: 'window',
           hwnd: matchedWin.hwnd,
+          processName: matchedWin.processName,
           label: `${matchedWin.processName || action.app_target} — ${matchedWin.title}`,
         };
         return {
@@ -1472,6 +1487,7 @@ export class CursorAgentManager {
         nextTarget: {
           kind: 'window',
           hwnd: found.hwnd,
+          processName: found.processName,
           label: `${found.processName || 'App'} — ${found.title}`,
         },
       };
@@ -1571,6 +1587,24 @@ export class CursorAgentManager {
       return { ok: false, error: 'Agen Kursor sedang berjalan. Hentikan sesi aktif terlebih dahulu.' };
     }
 
+    if (!request.incognito) {
+      const { lessons, standalone } = analyzeMessage(prompt);
+      if (lessons.length) {
+        try {
+          const learned = await this.learner.learn(lessons);
+          if (standalone) {
+            return learned.active ? { ok: true } : { ok: false, error: 'Belajar otomatis dijeda. Buka tab Memori untuk mengaktifkan.' };
+          }
+        } catch {
+          if (standalone) return { ok: false, error: 'Catatan lokal gagal disimpan.' };
+        }
+        if (this.activeRunId) return { ok: false, error: 'Agen sedang berjalan.' };
+      }
+    }
+    if (request.targetMode === 'window' && !request.targetHwnd) {
+      return { ok: false, error: 'Pilih jendela aplikasi Windows yang ingin dikontrol.' };
+    }
+
     const provider = this.config.provider;
     if (provider === 'gemini' && !this.secrets.geminiApiKey) {
       return { ok: false, error: 'Gemini API Key belum diisi. Buka tab Pengaturan API di panel Agen.' };
@@ -1661,6 +1695,14 @@ export class CursorAgentManager {
     let lastBlockedTrigger = '';
 
     try {
+      let context = '';
+      const used = new Set<string>();
+      if (!request.incognito && localModel(this.config.provider, this.config.customBaseUrl)) {
+        const profile = await readMemory(app.getPath('userData'));
+        const learned = await this.learner.settings();
+        context = [memoryContext(profile, request.prompt), learnedContext(learned)].join('\n');
+      }
+      if (signal.aborted || this.activeRunId !== runId) return;
       let target = await this.resolveInitialTarget(request);
       this.state.currentTargetLabel = target.label;
       this.syncWorkingMemoryToState(wm, 0);
@@ -1671,7 +1713,16 @@ export class CursorAgentManager {
           return;
         }
 
-        const observation = await this.observeTarget(target);
+        const rawObs = await this.observeTarget(target);
+        const activeAppContext =
+          rawObs.activeAppContext || rawObs.targetLabel || 'Layar Penuh Windows';
+        const observation: ObservationSnapshot = {
+          ...rawObs,
+          activeAppContext,
+          visualFingerprint:
+            rawObs.visualFingerprint ??
+            computeFallbackVisualFingerprint(rawObs.jpegBase64 ?? '', activeAppContext),
+        };
 
         // ── Post-Action Verification for previous step (MEMORY.md Law #4) ──
         if (prevObservation && prevStepEntry && prevAction && prevStepEntry.status === 'executed') {
@@ -1781,6 +1832,7 @@ export class CursorAgentManager {
             step,
             maxSteps: this.config.maxSteps,
             observation,
+            context,
             historyText: recentHistory,
             workingMemory: wm,
             retrievedMemory,
@@ -1884,6 +1936,9 @@ export class CursorAgentManager {
           reflection: proposed.reflection,
           strategy: proposed.strategy,
         };
+        // Keep text history, but avoid retransmitting old screenshots on each state update.
+        const expired = this.state.steps.at(-4);
+        if (expired) delete expired.thumbnailDataUrl;
         this.state.steps = [...this.state.steps, stepEntry];
         this.emitState();
 
@@ -1895,7 +1950,7 @@ export class CursorAgentManager {
             .slice(-6)
             .map((s) => s.summary)
             .join(' -> ');
-          if (verifiedTrail) {
+          if (!request.incognito && verifiedTrail) {
             await this.memory.recordProceduralSkill({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -1905,7 +1960,9 @@ export class CursorAgentManager {
               succeeded: true,
             });
           }
-          await this.memory.recordSkillFeedback(wm.appliedSkillIds, true);
+          if (!request.incognito) {
+            await this.memory.recordSkillFeedback(wm.appliedSkillIds, true);
+          }
           this.activeRunId = null;
           this.unregisterEmergencyShortcut();
           this.setStatus('completed');
@@ -1932,9 +1989,15 @@ export class CursorAgentManager {
           stepEntry.resultNote = decision.userReply
             ? `Jawaban pengguna: ${decision.userReply}`
             : 'Disetujui pengguna.';
+          let personalLessonsCount = 0;
+          if (!request.incognito && decision.userReply) {
+            const { lessons } = analyzeMessage(decision.userReply);
+            personalLessonsCount = lessons.length;
+            if (lessons.length) void this.learner.learn(lessons).catch(() => {});
+          }
           extraUserNote = decision.userReply || 'Pengguna menyetujui untuk melanjutkan.';
-          // Record human correction as a high-value Tier 2 episode (MEMORY.md §9.2)
-          if (decision.userReply) {
+          // Record operational human corrections as Tier 2 episodes (keep personal preferences local-only).
+          if (!request.incognito && decision.userReply && personalLessonsCount === 0) {
             void this.memory.recordEpisode({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -1979,6 +2042,12 @@ export class CursorAgentManager {
           this.host.afterAction?.();
         }
         target = execResult.nextTarget;
+        if (!request.incognito && !signal.aborted && target.processName &&
+            (proposed.action === 'launch_app' || proposed.action === 'switch_window') &&
+            !used.has(target.processName)) {
+          used.add(target.processName);
+          void this.learner.activity(target.processName)?.catch(() => {});
+        }
         this.state.currentTargetLabel = target.label;
         stepEntry.status = 'executed';
         stepEntry.resultNote = execResult.note;
