@@ -6,11 +6,9 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  KeyRound,
   Loader2,
   Minus,
   Monitor,
-  MousePointerClick,
   Play,
   RefreshCw,
   Settings2,
@@ -20,6 +18,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  MuseMemory,
+  MuseLearning,
+  LearningChange,
   CursorAgentConfigPublic,
   CursorAgentProvider,
   CursorAgentTargetMode,
@@ -80,8 +81,42 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     [floating, tabs, activeTabId]
   );
 
-  const [subTab, setSubTab] = useState<'run' | 'config'>('run');
+  const [subTab, setSubTab] = useState<'run' | 'config' | 'memory'>('run');
   const [config, setConfig] = useState<CursorAgentConfigPublic>(DEFAULT_WEB_AGENT_CONFIG);
+  const [learning, setLearning] = useState<MuseLearning>();
+  const [profile, setProfile] = useState<MuseMemory>();
+  const [field, setField] = useState<'soul' | 'memory'>('memory');
+  const [notice, setNotice] = useState('');
+  const [saving, setSaving] = useState(false);
+  const savedProfile = useRef<MuseMemory | undefined>(undefined);
+
+  async function openMemory() {
+    setSubTab('memory');
+    if (profile) return;
+    try {
+      savedProfile.current = await window.frameMuse!.readMuseMemory();
+      setProfile(savedProfile.current);
+    } catch {
+      setNotice('Gagal membaca profil lokal.');
+    }
+  }
+
+  async function persist(value: MuseMemory) {
+    setSaving(true);
+    try {
+      await window.frameMuse!.saveMuseMemory(value);
+      savedProfile.current = value;
+      setProfile(value);
+      setNotice('Tersimpan di perangkat ini.');
+      return true;
+    } catch {
+      setNotice('Gagal menyimpan. Periksa ruang disk dan batas 500.000 karakter.');
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const [prompt, setPrompt] = useState('');
   const [targetMode, setTargetMode] = useState<CursorAgentTargetMode>('auto');
   const [targetHwnd, setTargetHwnd] = useState('');
@@ -113,6 +148,24 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     agentState.status === 'running' ||
     agentState.status === 'waiting-approval' ||
     agentState.status === 'waiting-user';
+
+  async function refreshLearning(change?: LearningChange) {
+    if (!window.frameMuse) return;
+    try {
+      setLearning(await window.frameMuse.museLearning(change));
+    } catch {
+      setNotice('Gagal mengakses hasil belajar lokal.');
+    }
+  }
+
+  useEffect(() => {
+    if (!isRunning) void refreshLearning();
+  }, [isRunning]);
+
+  const localLessons = learning?.active && !activeTab?.isIncognito ? learning.lessons : [];
+  const compact = localLessons.some(l => l.key === 'length' && l.text.includes('ringkas'));
+  const favorites = localLessons.filter(l => (l.uses ?? 0) >= 2)
+    .sort((a, b) => b.uses! - a.uses!).slice(0, 2).map(l => 'Buka ' + l.text + '.');
 
   const hydrateConfig = async () => {
     const cfg = await fetchCursorAgentConfig();
@@ -245,18 +298,39 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       pushToast('Agen Kursor desktop hanya berjalan di aplikasi Electron Windows frameMuse.', 'warning');
       return;
     }
-    if (!activeProviderReady) {
-      setSubTab('config');
-      pushToast('Masukkan API Key Gemini atau OpenAI terlebih dahulu di Pengaturan API.', 'warning');
+    const note = finalPrompt.match(/^(\/ingat|\/soul|ingat bahwa|mulai sekarang)(?:\s+|$)([\s\S]*)/i);
+    if (note) {
+      if (saving) return;
+      const key = /soul|mulai sekarang/i.test(note[1]) ? 'soul' : 'memory';
+      setField(key);
+      setSubTab('memory');
+      try {
+        if (profile && profile !== savedProfile.current) {
+          setNotice("Simpan perubahan profil sebelum menambahkan catatan.");
+          return;
+        }
+        const current = profile ?? await window.frameMuse!.readMuseMemory();
+        savedProfile.current = current;
+        setProfile(current);
+        const text = note[2].trim().replace(/\s+/g, ' ');
+        if (!text || text.length > 290 || /password|kata sandi|api[ _-]?key|token|\botp\b|sk-[\w-]{12,}/i.test(text)) {
+          setNotice('Tulis catatan 1–290 karakter tanpa kredensial.');
+          return;
+        }
+        const line = '[Muse] ' + text;
+        const previous = current[key].split('\n').filter(l => l.trim() !== line).join('\n');
+        if (await persist({ ...current, [key]: previous ? previous + '\n' + line : line })) {
+          setPrompt('');
+          setNotice('Tersimpan di akhir dokumen. ' + text);
+        }
+      } catch {
+        setNotice('Gagal membaca profil lokal.');
+      }
       return;
     }
-    if (targetMode === 'window' && !targetHwnd) {
-      pushToast('Pilih jendela aplikasi Windows yang ingin dikontrol.', 'warning');
-      return;
-    }
-
     const res = await launchCursorAgentRun({
       prompt: finalPrompt,
+      incognito: activeTab?.isIncognito,
       targetMode,
       targetHwnd: targetMode === 'window' ? targetHwnd : undefined,
       desktopSessionId: activeTab?.desktopSessionId,
@@ -265,7 +339,12 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       activeTabTitle: activeTab?.title,
     });
     if (!res.ok) {
+      if (!activeProviderReady && res.error?.includes('API Key')) setSubTab('config');
       pushToast(res.error ?? 'Gagal memulai Agen Kursor.', 'error');
+    } else if (!res.runId) {
+      setPrompt('');
+      await refreshLearning();
+      pushToast('Preferensi tersimpan di perangkat ini. Lihat tab Memori.', 'success');
     }
   };
 
@@ -384,7 +463,6 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
           }`}
         >
-          <MousePointerClick className="h-3.5 w-3.5" />
           <span>Perintah Agen</span>
         </button>
         <button
@@ -396,15 +474,82 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
           }`}
         >
-          <KeyRound className="h-3.5 w-3.5" />
           <span>Pengaturan API</span>
           {!activeProviderReady ? (
             <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
           ) : null}
         </button>
+        {isElectron && (
+          <button type="button" disabled={isRunning} onClick={() => void openMemory()}
+            className={`rounded-[7px] px-2 py-1.5 text-xs font-medium ${subTab === 'memory' ? 'bg-[var(--bg-elevated)] shadow-sm' : 'text-[var(--fg-secondary)]'}`}>
+            Memori
+          </button>
+        )}
       </div>
 
-      {subTab === 'run' ? (
+      {subTab === 'memory' ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4 text-xs">
+          {learning && (
+            <section className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+              <label className="flex items-center gap-2 font-semibold">
+                <input type="checkbox" checked={learning.active}
+                  onChange={e => void refreshLearning({ active: e.target.checked })} />
+                Belajar otomatis di perangkat ini
+              </label>
+              <p className="leading-relaxed text-[var(--fg-secondary)]">
+                Muse mengenali preferensi dari pesan, jawaban klarifikasi, dan aplikasi yang digunakan agen.
+                Maksimal 40 catatan. Jeda untuk menghentikan pencatatan dan pemakaian hasil belajar.
+              </p>
+              <details>
+                <summary className="cursor-pointer font-medium">Hasil belajar ({learning.lessons.length})</summary>
+                {learning.lessons.length === 0 && <p className="mt-2">Coba tulis “Saya suka desain minimalis” atau “Jawab lebih ringkas”.</p>}
+                {[...learning.lessons].reverse().map(item => (
+                  <div key={item.key} className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+                    <span className="break-words"><strong>{item.field === 'soul' ? 'Soul' : 'Memory'}</strong> · {item.text}
+                      {item.uses ? ' · ' + item.uses + ' tugas' : ''}</span>
+                    <button className="shrink-0 underline" onClick={() => void refreshLearning({ forget: item.key })}>Lupakan</button>
+                  </div>
+                ))}
+                {learning.lessons.length > 0 && <button className="mt-3 text-red-500" onClick={() => {
+                  if (window.confirm('Hapus seluruh hasil belajar otomatis? Dokumen manual tetap tersimpan.')) void refreshLearning({ clear: true });
+                }}>Hapus semua hasil belajar</button>}
+              </details>
+            </section>
+          )}
+          {notice && <p role="status">{notice}</p>}
+          {profile && <>
+            <div className="flex items-center justify-between">
+              <select aria-label="Dokumen Muse" className="rounded bg-[var(--bg-canvas)] p-2"
+                value={field} onChange={e => setField(e.target.value as typeof field)}>
+                <option value="memory">Memory · fakta</option>
+                <option value="soul">Soul · gaya & kebiasaan</option>
+              </select>
+              <label className="cursor-pointer underline">Impor .md / .txt
+                <input type="file" hidden accept=".md,.txt" disabled={saving} onChange={async e => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (file.size > 2_000_000) return setNotice('Berkas terlalu besar.');
+                  try {
+                    const text = (await file.text()).replace(/^> \*\*About this file\.\*\*[^\n]*\n\s*/, '');
+                    setProfile({ ...profile, [field]: text });
+                    setNotice('Impor mengganti isi dokumen ini. Tekan Simpan untuk menerapkan.');
+                  } catch { setNotice('Gagal membaca berkas.'); }
+                }} />
+              </label>
+            </div>
+            <textarea aria-label="Isi dokumen" spellCheck={false} disabled={saving} value={profile[field]}
+              onChange={e => { setProfile({ ...profile, [field]: e.target.value }); setNotice('Perubahan belum disimpan.'); }}
+              className="min-h-32 flex-1 resize-none rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 leading-relaxed" />
+            <p>Dokumen manual terpisah dari hasil belajar. Hapus baris lalu simpan untuk melupakan.</p>
+            <label><input type="checkbox" checked={profile.enabled} disabled={saving}
+              onChange={e => { setProfile({ ...profile, enabled: e.target.checked }); setNotice('Perubahan belum disimpan.'); }} /> Gunakan juga cuplikan dokumen manual untuk model lokal.</label>
+            <p>Profil tanpa enkripsi. Hanya model di 127.0.0.1 atau [::1] menerima konteks lokal. Penyedia daring tetap menerima perintah tugas dan tangkapan layar.</p>
+            <button disabled={saving} className="rounded-lg bg-[var(--accent)] p-2 text-[var(--accent-fg)]"
+              onClick={() => void persist(profile)}>Simpan profil</button>
+          </>}
+        </div>
+      ) : subTab === 'run' ? (
         <div className="flex min-h-0 flex-1 flex-col">
           {/* Active Provider & Target Controls */}
           <div className="flex flex-col gap-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3.5 py-3">
@@ -583,7 +728,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                   <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
                     Contoh Perintah Cepat
                   </span>
-                  {QUICK_PROMPTS.map((sample) => (
+                  {[...favorites, ...QUICK_PROMPTS].slice(0, 3).map((sample) => (
                     <button
                       key={sample}
                       type="button"
@@ -639,15 +784,20 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                         )}
                       </span>
                     </div>
-                    <p className="mt-1 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                    {compact && step.status === 'executed' ? (
+                      <details className="mt-1 text-[11.5px]">
+                        <summary className="cursor-pointer">Detail langkah</summary>
+                        {step.thought}
+                      </details>
+                    ) : <p className="mt-1 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
                       {step.thought}
-                    </p>
+                    </p>}
                     {step.resultNote ? (
                       <div className="mt-1 font-mono text-[10.5px] text-[var(--fg-muted)]">
                         → {step.resultNote}
                       </div>
                     ) : null}
-                    {step.thumbnailDataUrl ? (
+                    {step.thumbnailDataUrl && !(compact && step.status === 'executed') ? (
                       <img
                         src={step.thumbnailDataUrl}
                         alt={`Tangkapan layar langkah ${step.step}`}

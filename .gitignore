@@ -6,3 +6,12 @@ release/
 .DS_Store
 .env
 .env.local
+
+# Private Muse profiles, imports and backups
+.muse/
+[Ss][Oo][Uu][Ll].*
+[Mm][Ee][Mm][Oo][Rr][Yy].*
+[Mm][Uu][Ss][Ee]-[Mm][Ee][Mm][Oo][Rr][Yy].*
+[Mm][Uu][Ss][Ee]-[Ss][Oo][Uu][Ll].*
+Pasted text*.txt
+[Mm][Uu][Ss][Ee]-[Ll][Ee][Aa][Rr][Nn][Ii][Nn][Gg].*

@@ -1,3 +1,5 @@
+import { pathToFileURL as memoryFileURL } from 'node:url';
+import { readMemory, saveMemory } from './museMemory';
 import {
   app,
   BrowserWindow,
@@ -733,15 +735,37 @@ function registerIpcHandlers(): void {
     cursorAgentManager.testConnection(override)
   );
   ipcMain.handle('fm:agent-get-state', () => cursorAgentManager.getStateSnapshot());
-  ipcMain.handle('fm:agent-start', (_event, request: CursorAgentRunRequest) =>
-    cursorAgentManager.startRun(request)
-  );
+  ipcMain.handle('fm:agent-start', (event, request: CursorAgentRunRequest) => {
+    checkMemorySender(event);
+    return cursorAgentManager.startRun(request);
+  });
   ipcMain.handle('fm:agent-stop', () => cursorAgentManager.stopRun());
   ipcMain.handle(
     'fm:agent-approval',
-    (_event, payload: { approved: boolean; userReply?: string }) =>
-      cursorAgentManager.respondApproval(payload)
+    (event, payload: { approved: boolean; userReply?: string }) => {
+      checkMemorySender(event);
+      return cursorAgentManager.respondApproval(payload);
+    }
   );
+  function checkMemorySender(event: Electron.IpcMainInvokeEvent) {
+    const entry = process.env.VITE_DEV_SERVER_URL || memoryFileURL(path.join(__dirname, '../dist/index.html')).href;
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+        event.senderFrame.url.split('#')[0] !== new URL(entry).href) {
+      throw new Error('Akses memori ditolak.');
+    }
+  }
+  ipcMain.handle('fm:learning', (event, change) => {
+    checkMemorySender(event);
+    return cursorAgentManager.learner.settings(change);
+  });
+  ipcMain.handle('fm:memory-read', (event) => {
+    checkMemorySender(event);
+    return readMemory(app.getPath('userData'));
+  });
+  ipcMain.handle('fm:memory-save', (event, value) => {
+    checkMemorySender(event);
+    return saveMemory(app.getPath('userData'), value);
+  });
   ipcMain.handle('fm:agent-clear', () => cursorAgentManager.clearHistory());
 }
 

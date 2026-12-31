@@ -128,6 +128,20 @@ npm run electron:build
 
 > Catatan npm 12+: bila peringatan `allowScripts` menahan postinstall `electron`, jalankan `npm install-scripts approve electron esbuild` lalu `npm rebuild electron esbuild` sebelum menjalankan `npm run electron:dev` atau `npm run electron:build`.
 
+## Soul dan Memory lokal di Electron
+
+**Memori → Belajar otomatis di perangkat ini** aktif sejak awal. Tulis preferensi biasa di Perintah Agen, misalnya “Saya suka desain minimalis” atau “Jawab lebih ringkas”. Pernyataan preferensi yang dikenali dan berdiri sendiri diproses tanpa API. Muse juga belajar dari jawaban klarifikasi saat menjalankan tugas.
+
+- **Soul** menyimpan gaya, panjang, bahasa, dan format jawaban yang dikenali. Koreksi terbaru menggantikan preferensi sejenis. Mode ringkas melipat detail langkah yang sudah dijalankan.
+- **Memory** menyimpan fakta singkat dan frekuensi pemakaian aplikasi yang dikenali setelah agen berhasil membuka atau beralih jendela. Aplikasi yang digunakan dalam dua tugas atau lebih dapat muncul di perintah cepat.
+- **Hasil belajar** menampung hingga 40 catatan. Pilih **Lupakan**, hapus semua hasil belajar, atau jeda pembelajaran dan penggunaan catatan otomatis. Pembelajaran memakai aturan sederhana yang dapat melewatkan atau salah menafsirkan pesan. Tidak ada pemantauan latar belakang di luar tugas agen.
+
+Profil tersimpan tanpa enkripsi di folder `userData` Electron sebagai `muse-memory.json` dan `muse-learning.json`. Jangan masukkan profil, cadangan, atau dokumen pribadi ke Git, log, dan paket distribusi. Di perangkat baru, pilih **Memori**, pilih dokumen **Soul** atau **Memory**, gunakan **Impor .md / .txt**, lalu **Simpan profil**. Dokumen manual tetap terpisah dari hasil belajar.
+
+Konteks profil hanya disertakan untuk endpoint OpenAI-compatible lokal di `127.0.0.1` atau `[::1]`. Gunakan server inferensi lokal tepercaya yang tidak meneruskan permintaan. Penggunaan cuplikan dokumen manual harus diaktifkan tersendiri. Penyedia daring tetap menerima isi perintah tugas, jawaban klarifikasi, riwayat aksi tugas, dan gambar layar yang diperlukan agen. Jangan sertakan informasi sensitif dalam perintah atau area tangkapan layar.
+
+Untuk menguji, jalankan `npm run build:electron` lalu `node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs`. Tes memakai data sintetis di direktori sementara.
+
 ## Konfigurasi Awal (Seed Apps)
 
 Saat pertama kali dijalankan, `frameMuse` memuat 3 profil workspace terisolasi dan 4 aplikasi internal interaktif yang langsung bekerja offline maupun online:
