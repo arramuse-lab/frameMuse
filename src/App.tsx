@@ -1,6 +1,9 @@
 import { useEffect } from 'react';
 import { AppEditorModal } from './components/AppEditorModal';
+import { DesktopAppsPanel } from './components/DesktopAppsPanel';
 import { DownloadPanel } from './components/DownloadPanel';
+import { ExtensionSidePanel } from './components/ExtensionSidePanel';
+import { ExtensionsPanel } from './components/ExtensionsPanel';
 import { LibraryPanel } from './components/LibraryPanel';
 import { Omnibox } from './components/Omnibox';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -39,7 +42,10 @@ export function App() {
         {!focusMode ? <SidebarDock /> : null}
         <WebViewport />
 
+        <ExtensionSidePanel />
         {activePanel === 'downloads' ? <DownloadPanel /> : null}
+        {activePanel === 'extensions' ? <ExtensionsPanel /> : null}
+        {activePanel === 'desktop-apps' ? <DesktopAppsPanel /> : null}
         {activePanel === 'history' || activePanel === 'bookmarks' ? (
           <LibraryPanel mode={activePanel} />
         ) : null}

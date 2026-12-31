@@ -1,4 +1,9 @@
 import { create } from 'zustand';
+import type {
+  DesktopAppSessionInfo,
+  ExtensionTabGroupEvent,
+  InstalledExtensionInfo,
+} from '../../electron/types';
 import {
   DEFAULT_SETTINGS,
   HOME_URL,
@@ -16,6 +21,7 @@ import type {
   Bookmark,
   DocDocument,
   DownloadRecord,
+  ExtensionSidePanelState,
   FindState,
   HistoryEntry,
   MailMessage,
@@ -29,13 +35,25 @@ import type {
   UserAgentMode,
   Workspace,
 } from '../types/browser';
-import { setElectronAdBlock } from '../utils/runtime';
+import {
+  disposeDesktopSession,
+  notifyExtensionSidePanelClosed,
+  setElectronAdBlock,
+  undockAllDesktopWindows,
+} from '../utils/runtime';
 import {
   clearPersistedState,
   loadPersistedState,
   schedulePersistState,
 } from '../utils/storage';
-import { getInternalTitle, isInternalUrl, parseOmniboxInput } from '../utils/url';
+import {
+  buildDesktopAppUrl,
+  type DesktopAppUrlParams,
+  getInternalTitle,
+  isDesktopAppUrl,
+  isInternalUrl,
+  parseOmniboxInput,
+} from '../utils/url';
 
 const STORAGE_VERSION = 1;
 const MIN_ZOOM = 0.5;
@@ -54,6 +72,7 @@ function makeTab(params: {
   isIncognito?: boolean;
   isPinned?: boolean;
   userAgentMode?: UserAgentMode;
+  extensionCreateRequestId?: string;
 }): Tab {
   const url = params.url || HOME_URL;
   const resolvedTitle =
@@ -64,7 +83,7 @@ function makeTab(params: {
     url,
     isPinned: params.isPinned ?? false,
     isIncognito: params.isIncognito ?? false,
-    isLoading: !isInternalUrl(url),
+    isLoading: !isInternalUrl(url) || isDesktopAppUrl(url),
     isMuted: false,
     isAudible: false,
     zoom: 1,
@@ -76,6 +95,7 @@ function makeTab(params: {
     lastActiveAt: Date.now(),
     error: null,
     reloadToken: 0,
+    extensionCreateRequestId: params.extensionCreateRequestId,
   };
 }
 
@@ -86,9 +106,20 @@ function sortTabsWithPinnedFirst(tabs: Tab[]): Tab[] {
 }
 
 function extractPersistedSnapshot(state: BrowserStoreState): PersistedState {
-  // Never persist incognito tabs or private browsing artifacts to disk.
+  // Never persist incognito tabs or ephemeral runtime Electron handles to disk.
   const nonIncognitoTabs = state.settings.restoreSession
-    ? state.tabs.filter((t) => !t.isIncognito).map((t) => ({ ...t, isLoading: false, error: null }))
+    ? state.tabs
+        .filter((t) => !t.isIncognito)
+        .map((t) => ({
+          ...t,
+          isLoading: false,
+          error: null,
+          webContentsId: undefined,
+          extensionCreateRequestId: undefined,
+          desktopSessionId: undefined,
+          desktopFrameUrl: undefined,
+          tabGroup: undefined,
+        }))
     : [];
   const activeTab = nonIncognitoTabs.find((t) => t.id === state.activeTabId);
 
@@ -133,6 +164,9 @@ interface BrowserStoreState {
   notes: NoteItem[];
   mail: MailMessage[];
   blockedTrackerCount: number;
+  extensions: InstalledExtensionInfo[];
+  extensionSidePanel: ExtensionSidePanelState | null;
+  desktopSessions: Record<string, DesktopAppSessionInfo>;
 
   hydrate: () => Promise<void>;
   pushToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -146,6 +180,19 @@ interface BrowserStoreState {
   openAppModal: (appId?: string | null) => void;
   closeAppModal: () => void;
 
+  // Extensions & Desktop App Sessions
+  setExtensions: (extensions: InstalledExtensionInfo[]) => void;
+  setExtensionSidePanel: (panel: ExtensionSidePanelState | null) => void;
+  closeExtensionSidePanel: () => void;
+  upsertDesktopSession: (session: DesktopAppSessionInfo) => void;
+  setTabWebContentsId: (tabId: string, webContentsId: number) => void;
+  setTabDesktopSession: (tabId: string, sessionId: string, frameUrl: string) => void;
+  activateTabByWebContentsId: (webContentsId: number) => void;
+  closeTabByWebContentsId: (webContentsId: number) => void;
+  setTabPinnedByWebContentsId: (webContentsId: number, pinned: boolean) => void;
+  applyExtensionTabGroup: (event: ExtensionTabGroupEvent) => void;
+  openDesktopAppTab: (config: DesktopAppUrlParams & { workspaceId?: string }) => string;
+
   // Tabs & Navigation
   openTab: (options?: {
     url?: string;
@@ -153,7 +200,9 @@ interface BrowserStoreState {
     workspaceId?: string;
     partition?: string;
     isIncognito?: boolean;
+    isPinned?: boolean;
     activate?: boolean;
+    extensionCreateRequestId?: string;
   }) => string;
   openIncognitoTab: (url?: string) => string;
   closeTab: (tabId: string) => void;
@@ -272,6 +321,9 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
   notes: SEED_NOTES,
   mail: SEED_MAIL,
   blockedTrackerCount: 0,
+  extensions: [],
+  extensionSidePanel: null,
+  desktopSessions: {},
 
   hydrate: async () => {
     const saved = await loadPersistedState();
@@ -297,6 +349,10 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
           isLoading: false,
           error: null,
           isAudible: false,
+          webContentsId: undefined,
+          extensionCreateRequestId: undefined,
+          desktopSessionId: undefined,
+          desktopFrameUrl: undefined,
         }));
     }
     if (tabs.length === 0) {
@@ -350,10 +406,20 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
     set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
   },
 
-  setActivePanel: (panel) => set({ activePanel: panel }),
+  setActivePanel: (panel) => {
+    if (panel !== 'none') {
+      undockAllDesktopWindows();
+    }
+    set({ activePanel: panel });
+  },
 
-  togglePanel: (panel) =>
-    set((state) => ({ activePanel: state.activePanel === panel ? 'none' : panel })),
+  togglePanel: (panel) => {
+    const next = get().activePanel === panel ? 'none' : panel;
+    if (next !== 'none') {
+      undockAllDesktopWindows();
+    }
+    set({ activePanel: next });
+  },
 
   toggleSidebar: () => {
     set((state) => ({
@@ -370,10 +436,141 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
       omniboxFocusTick: state.omniboxFocusTick + 1,
     })),
 
-  openAppModal: (appId = null) => set({ appModalOpen: true, editingAppId: appId }),
+  openAppModal: (appId = null) => {
+    undockAllDesktopWindows();
+    set({ appModalOpen: true, editingAppId: appId });
+  },
   closeAppModal: () => set({ appModalOpen: false, editingAppId: null }),
 
+  setExtensions: (extensions) => set({ extensions }),
+
+  setExtensionSidePanel: (panel) => {
+    if (panel) {
+      undockAllDesktopWindows();
+    }
+    set({ extensionSidePanel: panel });
+  },
+
+  closeExtensionSidePanel: () => {
+    const current = get().extensionSidePanel;
+    if (current) {
+      void notifyExtensionSidePanelClosed({
+        extensionId: current.extensionId,
+        partition: current.partition,
+      });
+    }
+    set({ extensionSidePanel: null });
+  },
+
+  upsertDesktopSession: (session) => {
+    set((state) => ({
+      desktopSessions: {
+        ...state.desktopSessions,
+        [session.sessionId]: session,
+      },
+      tabs: state.tabs.map((t) =>
+        t.desktopSessionId === session.sessionId
+          ? {
+              ...t,
+              title: session.windowTitle || session.name || t.title,
+              isLoading: session.status === 'launching',
+            }
+          : t
+      ),
+    }));
+  },
+
+  setTabWebContentsId: (tabId, webContentsId) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId ? { ...t, webContentsId, extensionCreateRequestId: undefined } : t
+      ),
+    }));
+  },
+
+  setTabDesktopSession: (tabId, sessionId, frameUrl) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId
+          ? { ...t, desktopSessionId: sessionId, desktopFrameUrl: frameUrl, isLoading: false }
+          : t
+      ),
+    }));
+  },
+
+  activateTabByWebContentsId: (webContentsId) => {
+    const match = get().tabs.find((t) => t.webContentsId === webContentsId);
+    if (match) {
+      get().activateTab(match.id);
+    }
+  },
+
+  closeTabByWebContentsId: (webContentsId) => {
+    const match = get().tabs.find((t) => t.webContentsId === webContentsId);
+    if (match) {
+      get().closeTab(match.id);
+    }
+  },
+
+  setTabPinnedByWebContentsId: (webContentsId, pinned) => {
+    set((state) => ({
+      tabs: sortTabsWithPinnedFirst(
+        state.tabs.map((t) => (t.webContentsId === webContentsId ? { ...t, isPinned: pinned } : t))
+      ),
+    }));
+    persistAfterUpdate(get);
+  },
+
+  applyExtensionTabGroup: (event) => {
+    const memberSet = new Set(event.webContentsIds);
+    set((state) => ({
+      tabs: state.tabs.map((t) => {
+        if (event.removed && t.tabGroup?.id === event.groupId) {
+          return { ...t, tabGroup: undefined };
+        }
+        if (t.webContentsId !== undefined && memberSet.has(t.webContentsId)) {
+          return {
+            ...t,
+            tabGroup: {
+              id: event.groupId,
+              title: event.title,
+              color: event.color,
+            },
+          };
+        }
+        if (t.tabGroup?.id === event.groupId && (t.webContentsId === undefined || !memberSet.has(t.webContentsId))) {
+          return { ...t, tabGroup: undefined };
+        }
+        return t;
+      }),
+    }));
+  },
+
+  openDesktopAppTab: (config) => {
+    const url = buildDesktopAppUrl(config);
+    const state = get();
+    const existing = state.tabs.find(
+      (t) =>
+        !t.isIncognito &&
+        isDesktopAppUrl(t.url) &&
+        (t.url === url ||
+          (config.hwnd && t.url.includes(`hwnd=${encodeURIComponent(config.hwnd)}`)) ||
+          (config.executablePath &&
+            t.url.toLowerCase().includes(encodeURIComponent(config.executablePath).toLowerCase())))
+    );
+    if (existing) {
+      get().activateTab(existing.id);
+      return existing.id;
+    }
+    return get().openTab({
+      url,
+      title: config.name || config.windowTitleHint || 'Aplikasi Desktop',
+      workspaceId: config.workspaceId,
+    });
+  },
+
   openTab: (options = {}) => {
+    undockAllDesktopWindows();
     const state = get();
     const isIncognito = Boolean(options.isIncognito);
     const workspace =
@@ -385,16 +582,25 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
     const targetUrl = options.url ?? HOME_URL;
 
     const parsed = parseOmniboxInput(targetUrl, state.settings.searchEngine);
+    const resolvedUrl =
+      targetUrl === 'about:blank'
+        ? 'about:blank'
+        : parsed.mode === 'blocked' || parsed.mode === 'invalid'
+        ? targetUrl
+        : parsed.url;
+
     const tab = makeTab({
-      url: parsed.mode === 'blocked' || parsed.mode === 'invalid' ? targetUrl : parsed.url,
-      title: options.title,
+      url: resolvedUrl,
+      title: options.title ?? (parsed.mode === 'desktop-app' ? parsed.displayLabel : undefined),
       workspaceId: workspace.id,
       partition,
       isIncognito,
+      isPinned: options.isPinned,
       userAgentMode: state.settings.defaultUserAgent,
+      extensionCreateRequestId: options.extensionCreateRequestId,
     });
 
-    if (parsed.mode === 'blocked' || parsed.mode === 'invalid') {
+    if (targetUrl !== 'about:blank' && (parsed.mode === 'blocked' || parsed.mode === 'invalid')) {
       tab.isLoading = false;
       tab.error = {
         code: parsed.mode === 'blocked' ? 'blocked-scheme' : 'invalid-url',
@@ -415,7 +621,7 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
       find: { ...prev.find, isOpen: false },
     }));
 
-    if (isInternalUrl(tab.url) && tab.url !== HOME_URL) {
+    if ((isInternalUrl(tab.url) || isDesktopAppUrl(tab.url)) && tab.url !== HOME_URL) {
       get().recordHistory(tab.url, tab.title, workspace.id, isIncognito);
     }
     persistAfterUpdate(get);
@@ -434,6 +640,12 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
     if (index === -1) {
       return;
     }
+
+    const closing = state.tabs[index];
+    if (closing.desktopSessionId) {
+      disposeDesktopSession(closing.desktopSessionId);
+    }
+    undockAllDesktopWindows();
 
     const remaining = state.tabs.filter((t) => t.id !== tabId);
     if (remaining.length === 0) {
@@ -463,6 +675,9 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
     const target = get().tabs.find((t) => t.id === tabId);
     if (!target) {
       return;
+    }
+    if (get().activeTabId !== tabId) {
+      undockAllDesktopWindows();
     }
     set((state) => ({
       activeTabId: tabId,
@@ -557,7 +772,7 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
                       ? 'Skema URL diblokir demi keamanan'
                       : 'Alamat URL tidak valid',
                   description:
-                    parsed.reason ?? 'Gunakan alamat http://, https://, atau kata kunci pencarian.',
+                    parsed.reason ?? 'Gunakan alamat http://, https://, path aplikasi lokal, atau kata kunci pencarian.',
                   url: rawInput.trim(),
                 },
               }
@@ -567,12 +782,16 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
       return;
     }
 
+    if (target.desktopSessionId && target.url !== parsed.url) {
+      disposeDesktopSession(target.desktopSessionId);
+    }
+
     const nextHistory = target.historyStack.slice(0, target.historyIndex + 1);
     if (nextHistory[nextHistory.length - 1] !== parsed.url) {
       nextHistory.push(parsed.url);
     }
     const nextTitle =
-      parsed.mode === 'internal'
+      parsed.mode === 'internal' || parsed.mode === 'desktop-app'
         ? parsed.displayLabel
         : parsed.mode === 'search'
         ? rawInput.trim()
@@ -586,12 +805,14 @@ export const useBrowserStore = create<BrowserStoreState>((set, get) => ({
               url: parsed.url,
               title: nextTitle,
               favicon: undefined,
-              isLoading: !isInternalUrl(parsed.url),
+              isLoading: !isInternalUrl(parsed.url) || parsed.mode === 'desktop-app',
               error: null,
               historyStack: nextHistory,
               historyIndex: nextHistory.length - 1,
               lastActiveAt: Date.now(),
               reloadToken: t.reloadToken + 1,
+              desktopSessionId: parsed.url === t.url ? t.desktopSessionId : undefined,
+              desktopFrameUrl: parsed.url === t.url ? t.desktopFrameUrl : undefined,
             }
           : t
       ),

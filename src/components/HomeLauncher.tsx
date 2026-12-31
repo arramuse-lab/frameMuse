@@ -4,14 +4,16 @@ import {
   ExternalLink,
   EyeOff,
   Globe,
+  Monitor,
   Plus,
+  Puzzle,
   Search,
 } from 'lucide-react';
 import { useBrowserStore } from '../store/useBrowserStore';
 import type { SearchEngine } from '../types/browser';
 import { formatRelativeTime } from '../utils/runtime';
 import { modKeyLabel } from '../utils/shortcuts';
-import { extractDomain, SEARCH_ENGINE_CONFIG } from '../utils/url';
+import { extractDomain, MUSE_EXTENSION_ID, SEARCH_ENGINE_CONFIG } from '../utils/url';
 import { AppIcon } from './AppIcon';
 
 interface HomeLauncherProps {
@@ -26,11 +28,13 @@ export function HomeLauncher({ tabId }: HomeLauncherProps) {
   const bookmarks = useBrowserStore((s) => s.bookmarks);
   const history = useBrowserStore((s) => s.history);
   const settings = useBrowserStore((s) => s.settings);
+  const extensions = useBrowserStore((s) => s.extensions);
 
   const navigateTab = useBrowserStore((s) => s.navigateTab);
   const openTab = useBrowserStore((s) => s.openTab);
   const openAppModal = useBrowserStore((s) => s.openAppModal);
   const updateSettings = useBrowserStore((s) => s.updateSettings);
+  const togglePanel = useBrowserStore((s) => s.togglePanel);
 
   const [query, setQuery] = useState('');
   const [selectedFolder, setSelectedFolder] = useState<string>('Semua');
@@ -51,6 +55,7 @@ export function HomeLauncher({ tabId }: HomeLauncherProps) {
   const quickWebLinks = bookmarks.filter((b) => b.url.startsWith('https://')).slice(0, 4);
   const mod = modKeyLabel();
   const engine = SEARCH_ENGINE_CONFIG[settings.searchEngine];
+  const hasMuse = extensions.some((e) => e.id === MUSE_EXTENSION_ID && e.enabled);
 
   const formattedDate = new Date().toLocaleDateString('id-ID', {
     weekday: 'long',
@@ -103,7 +108,7 @@ export function HomeLauncher({ tabId }: HomeLauncherProps) {
           className="w-full"
         >
           <label htmlFor="launcher-search-input" className="sr-only">
-            Cari web atau masukkan alamat situs
+            Cari web, alamat situs, atau path aplikasi desktop lokal
           </label>
           <div className="fm-transition flex h-[50px] w-full items-center gap-3 rounded-[11px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 shadow-[var(--shadow-sm)] focus-within:border-[var(--accent)]">
             <Search className="w-4 h-4 shrink-0 text-[var(--fg-muted)]" />
@@ -112,7 +117,7 @@ export function HomeLauncher({ tabId }: HomeLauncherProps) {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={`Masukkan URL atau cari di ${engine.label}...`}
+              placeholder={`Masukkan URL, path aplikasi (C:\\...\\app.exe), atau cari di ${engine.label}...`}
               className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
             />
             <div className="hidden items-center gap-1 border-l border-[var(--border-hairline)] pl-3 @2xl:flex">
@@ -156,6 +161,47 @@ export function HomeLauncher({ tabId }: HomeLauncherProps) {
             ))}
           </div>
         </form>
+
+        {/* Desktop Frame & Chrome Extensions Quick Strip */}
+        <div className="grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => togglePanel('desktop-apps')}
+            className="fm-transition fm-pressable flex items-center gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]"
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Monitor className="w-4 h-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-semibold text-[var(--fg-primary)]">
+                Buka Aplikasi Desktop & Jendela Lokal
+              </span>
+              <span className="block truncate text-[12px] text-[var(--fg-secondary)]">
+                Jalankan .exe atau bingkai jendela aktif di dalam tab browser
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => togglePanel('extensions')}
+            className="fm-transition fm-pressable flex items-center gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-left hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)]"
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Puzzle className="w-4 h-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-semibold text-[var(--fg-primary)]">
+                {hasMuse ? 'Ekstensi Chrome (Muse Aktif)' : 'Pasang Plugin Chrome Web Store'}
+              </span>
+              <span className="block truncate text-[12px] text-[var(--fg-secondary)]">
+                {extensions.length > 0
+                  ? `${extensions.length} ekstensi terpasang · Side Panel & kontrol tab aktif`
+                  : 'Dukung Muse dari Meta, CRX3, dan ekstensi Manifest V3'}
+              </span>
+            </span>
+          </button>
+        </div>
       </section>
 
       {/* Pinned Apps Quick Access Grid */}

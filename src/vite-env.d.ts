@@ -1,11 +1,11 @@
 /// <reference types="vite/client" />
 import type { FrameMuseBridge } from '../electron/types';
-import type { DetailedHTMLProps, HTMLAttributes } from 'react';
 
 export interface ElectronWebviewElement extends HTMLElement {
   src: string;
   partition: string;
   useragent: string;
+  getWebContentsId: () => number;
   loadURL: (url: string) => Promise<void>;
   reload: () => void;
   reloadIgnoringCache: () => void;
@@ -31,22 +31,16 @@ export interface ElectronWebviewElement extends HTMLElement {
   openDevTools: () => void;
 }
 
+declare module 'react' {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  interface WebViewHTMLAttributes<T> {
+    name?: string;
+  }
+}
+
 declare global {
   interface Window {
     frameMuse?: FrameMuseBridge;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-namespace
-  namespace JSX {
-    interface IntrinsicElements {
-      webview: DetailedHTMLProps<HTMLAttributes<ElectronWebviewElement>, ElectronWebviewElement> & {
-        src?: string;
-        partition?: string;
-        useragent?: string;
-        allowpopups?: string;
-        webpreferences?: string;
-      };
-    }
   }
 }
 

@@ -1,4 +1,5 @@
 import {
+  AppWindow,
   BookOpen,
   Calendar,
   CheckSquare,
@@ -10,7 +11,9 @@ import {
   Layers,
   Mail,
   MessageSquare,
+  Monitor,
   Newspaper,
+  Terminal,
 } from 'lucide-react';
 import type { AppIconKey } from '../types/browser';
 
@@ -43,6 +46,12 @@ export function AppIcon({ name, className = 'w-4 h-4' }: AppIconProps) {
       return <MessageSquare className={className} />;
     case 'database':
       return <Database className={className} />;
+    case 'monitor':
+      return <Monitor className={className} />;
+    case 'app-window':
+      return <AppWindow className={className} />;
+    case 'terminal':
+      return <Terminal className={className} />;
     case 'globe':
     default:
       return <Globe className={className} />;
@@ -50,11 +59,14 @@ export function AppIcon({ name, className = 'w-4 h-4' }: AppIconProps) {
 }
 
 export const APP_ICON_OPTIONS: { key: AppIconKey; label: string }[] = [
+  { key: 'monitor', label: 'Aplikasi Desktop' },
+  { key: 'app-window', label: 'Jendela Lokal' },
+  { key: 'terminal', label: 'Terminal / CLI' },
+  { key: 'globe', label: 'Web' },
   { key: 'file-text', label: 'Dokumen' },
   { key: 'mail', label: 'Surel' },
   { key: 'newspaper', label: 'Berita' },
   { key: 'check-square', label: 'Catatan' },
-  { key: 'globe', label: 'Web' },
   { key: 'code', label: 'Kode' },
   { key: 'book-open', label: 'Buku' },
   { key: 'compass', label: 'Riset' },

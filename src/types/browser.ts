@@ -1,10 +1,27 @@
-import type { DownloadState } from '../../electron/types';
+import type {
+  DesktopAppViewMode,
+  DownloadState,
+} from '../../electron/types';
 
 export type SearchEngine = 'google' | 'duckduckgo' | 'bing';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type UserAgentMode = 'desktop' | 'mobile';
-export type SecurityStatus = 'internal' | 'secure' | 'insecure' | 'blocked' | 'invalid';
-export type ActivePanel = 'none' | 'downloads' | 'history' | 'bookmarks' | 'settings';
+export type SecurityStatus =
+  | 'internal'
+  | 'desktop-app'
+  | 'extension'
+  | 'secure'
+  | 'insecure'
+  | 'blocked'
+  | 'invalid';
+export type ActivePanel =
+  | 'none'
+  | 'downloads'
+  | 'history'
+  | 'bookmarks'
+  | 'settings'
+  | 'extensions'
+  | 'desktop-apps';
 
 export type TabErrorCode =
   | 'offline'
@@ -21,6 +38,12 @@ export interface TabError {
   description: string;
   url: string;
   detail?: string;
+}
+
+export interface TabGroupMeta {
+  id: number;
+  title: string;
+  color: string;
 }
 
 export interface Tab {
@@ -43,6 +66,19 @@ export interface Tab {
   error: TabError | null;
   frameHintShown?: boolean;
   reloadToken: number;
+  webContentsId?: number;
+  extensionCreateRequestId?: string;
+  desktopSessionId?: string;
+  desktopFrameUrl?: string;
+  tabGroup?: TabGroupMeta;
+}
+
+export interface ExtensionSidePanelState {
+  extensionId: string;
+  name: string;
+  iconDataUrl?: string;
+  url: string;
+  partition: string;
 }
 
 export interface Workspace {
@@ -66,7 +102,10 @@ export type AppIconKey =
   | 'layers'
   | 'calendar'
   | 'message-square'
-  | 'database';
+  | 'database'
+  | 'monitor'
+  | 'app-window'
+  | 'terminal';
 
 export interface PinnedApp {
   id: string;
@@ -78,6 +117,12 @@ export interface PinnedApp {
   workspaceId: string;
   description?: string;
   isBuiltIn?: boolean;
+  appType?: 'web' | 'desktop-app';
+  executablePath?: string;
+  launchArgs?: string;
+  windowTitleHint?: string;
+  desktopMode?: DesktopAppViewMode;
+  autoLaunch?: boolean;
 }
 
 export interface BookmarkFolder {

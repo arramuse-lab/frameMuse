@@ -9,6 +9,9 @@ import {
   WebContents,
 } from 'electron';
 import path from 'node:path';
+import { DesktopController } from './desktopController';
+import { DesktopFrameServer } from './desktopFrameServer';
+import { FrameMuseExtensionsManager } from './extensionsManager';
 import {
   isAllowedWebUrl,
   isIncognitoPartition,
@@ -19,9 +22,13 @@ import {
   sanitizePartition,
 } from './security';
 import type {
+  AnchorRect,
   ClearSiteDataPayload,
+  DesktopAppLaunchConfig,
+  DesktopWindowAction,
   DownloadAction,
   ElectronDownloadEvent,
+  WindowBounds,
   WindowControlAction,
 } from './types';
 
@@ -40,6 +47,22 @@ function emitToMain<T>(channel: string, payload: T): void {
   }
 }
 
+const desktopController = new DesktopController(() => mainWindow);
+const desktopFrameServer = new DesktopFrameServer({
+  getMainWindow: () => mainWindow,
+  emitToMain,
+  controller: desktopController,
+});
+const extensionsManager = new FrameMuseExtensionsManager({
+  getMainWindow: () => mainWindow,
+  emitToMain,
+  isAdBlockEnabled: () => adBlockEnabled,
+  incrementBlockedCount: (partition: string) => {
+    blockedCounts.set(partition, (blockedCounts.get(partition) ?? 0) + 1);
+  },
+  getLocalFrameOrigin: () => desktopFrameServer.getOrigin(),
+});
+
 function getPartitionFromSession(targetSession: Session): string {
   for (const partition of configuredSessions) {
     if (session.fromPartition(partition) === targetSession) {
@@ -47,6 +70,19 @@ function getPartitionFromSession(targetSession: Session): string {
     }
   }
   return 'persist:ws-default';
+}
+
+function isUrlPermittedInPartition(rawUrl: string, partition: string): boolean {
+  if (isAllowedWebUrl(rawUrl)) {
+    return true;
+  }
+  if (desktopFrameServer.isLocalFrameUrl(rawUrl)) {
+    return true;
+  }
+  if (extensionsManager.isLoadedExtensionUrl(rawUrl, partition)) {
+    return true;
+  }
+  return false;
 }
 
 function sendDownloadSnapshot(
@@ -83,28 +119,64 @@ function configurePartitionSession(rawPartition: string): Session {
   configuredSessions.add(partition);
   blockedCounts.set(partition, 0);
 
-  targetSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    const allowed = new Set(['fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'mediaKeySystem']);
-    callback(allowed.has(permission));
+  targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const requestingUrl = details?.requestingUrl || webContents.getURL() || '';
+    const isLocalFrame = desktopFrameServer.isLocalFrameUrl(requestingUrl);
+    const isExtension = extensionsManager.isLoadedExtensionUrl(requestingUrl, partition);
+
+    const alwaysAllowed = new Set([
+      'fullscreen',
+      'clipboard-read',
+      'clipboard-sanitized-write',
+      'mediaKeySystem',
+      'notifications',
+    ]);
+    if (alwaysAllowed.has(permission)) {
+      callback(true);
+      return;
+    }
+    if ((permission === 'display-capture' || permission === 'media') && (isLocalFrame || isExtension)) {
+      callback(true);
+      return;
+    }
+    callback(false);
   });
 
-  // Basic ad/tracker blocker hook applied cleanly to external HTTP(S) sub-requests.
-  targetSession.webRequest.onBeforeRequest((details, callback) => {
-    if (!adBlockEnabled) {
-      callback({ cancel: false });
-      return;
+  // Fulfill getDisplayMedia() automatically for internal Desktop App Frame <webview> pages.
+  targetSession.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const frameUrl = request.frame?.url || request.frame?.top?.url || '';
+      if (frameUrl && desktopFrameServer.isLocalFrameUrl(frameUrl)) {
+        const source = await desktopFrameServer.resolveDisplayMediaSourceForUrl(frameUrl);
+        if (source) {
+          callback({ video: source });
+          return;
+        }
+      }
+      callback({});
+    } catch {
+      callback({});
     }
-    if (details.resourceType === 'mainFrame') {
-      callback({ cancel: false });
-      return;
-    }
-    if (isTrackerUrl(details.url)) {
-      blockedCounts.set(partition, (blockedCounts.get(partition) ?? 0) + 1);
-      callback({ cancel: true });
-      return;
-    }
-    callback({ cancel: false });
   });
+
+  if (isIncognitoPartition(partition)) {
+    // Incognito sessions do not load Chrome extensions; attach standalone tracker blocker.
+    targetSession.webRequest.onBeforeRequest((details, callback) => {
+      if (!adBlockEnabled || details.resourceType === 'mainFrame') {
+        callback({ cancel: false });
+        return;
+      }
+      if (isTrackerUrl(details.url)) {
+        blockedCounts.set(partition, (blockedCounts.get(partition) ?? 0) + 1);
+        callback({ cancel: true });
+        return;
+      }
+      callback({ cancel: false });
+    });
+  } else {
+    // Persistent workspace sessions receive full Chrome Extension API support + webRequest bridge.
+    extensionsManager.attachSession(partition, targetSession);
+  }
 
   targetSession.on('will-download', (_event, item) => {
     const id = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -149,23 +221,23 @@ function attachWebContentsGuards(contents: WebContents, partition: string): void
   const isIncognito = isIncognitoPartition(partition);
 
   contents.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedWebUrl(targetUrl)) {
+    if (!isUrlPermittedInPartition(targetUrl, partition)) {
       event.preventDefault();
     }
   });
 
   contents.setWindowOpenHandler(({ url, features }) => {
-    if (!isAllowedWebUrl(url)) {
+    if (!isUrlPermittedInPartition(url, partition)) {
       return { action: 'deny' };
     }
 
-    // Keep OAuth / SSO flows in a focused child popup so window.opener callbacks continue to work.
+    // Keep OAuth / SSO flows (including Meta/Muse, Google, GitHub) in a child popup so window.opener works.
     if (isLikelyOAuthPopup(url, features)) {
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
-          width: 520,
-          height: 680,
+          width: 540,
+          height: 700,
           autoHideMenuBar: true,
           parent: mainWindow ?? undefined,
           webPreferences: {
@@ -196,8 +268,8 @@ function createMainWindow(): void {
   const isMac = process.platform === 'darwin';
 
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 860,
+    width: 1380,
+    height: 880,
     minWidth: 760,
     minHeight: 540,
     title: 'frameMuse',
@@ -216,16 +288,28 @@ function createMainWindow(): void {
   });
 
   configurePartitionSession('persist:ws-default');
+  extensionsManager.ensureCrxProtocol(mainWindow.webContents.session);
 
-  // Hard-lock every <webview> attached by the renderer before it loads external content.
+  // Track metadata passed from will-attach-webview -> did-attach-webview reliably
+  // (guestContents.getURL() may still be empty at did-attach-webview time).
+  const pendingAttachQueue: Array<{ src: string; isSidePanel: boolean }> = [];
+
+  // Hard-lock every <webview> attached by the renderer before it loads content.
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
     const partition = sanitizePartition(params.partition);
-    if (params.src && !isAllowedWebUrl(params.src)) {
+    configurePartitionSession(partition);
+
+    if (params.src && !isUrlPermittedInPartition(params.src, partition)) {
       event.preventDefault();
       return;
     }
 
-    // Never allow guest pages to inherit Node access or custom preload scripts.
+    pendingAttachQueue.push({
+      src: params.src ?? '',
+      isSidePanel: params.name === 'framemuse-extension-sidepanel',
+    });
+
+    // Never allow guest pages to inherit Node access or untrusted preload scripts.
     delete webPreferences.preload;
     webPreferences.nodeIntegration = false;
     webPreferences.nodeIntegrationInWorker = false;
@@ -235,19 +319,71 @@ function createMainWindow(): void {
     webPreferences.webSecurity = true;
     webPreferences.allowRunningInsecureContent = false;
     webPreferences.partition = partition;
-
-    configurePartitionSession(partition);
   });
 
   mainWindow.webContents.on('did-attach-webview', (_event, guestContents) => {
     const partition = getPartitionFromSession(guestContents.session);
     attachWebContentsGuards(guestContents, partition);
+
+    const meta = pendingAttachQueue.shift();
+    const initialUrl = meta?.src || guestContents.getURL();
+    const isSidePanel = Boolean(meta?.isSidePanel);
+
+    const bindDesktopUrl = (url: string) => {
+      const sessionId = desktopFrameServer.getSessionIdFromUrl(url);
+      if (sessionId) {
+        desktopFrameServer.bindWebContentsToSession(guestContents.id, sessionId);
+      }
+    };
+    bindDesktopUrl(initialUrl);
+    guestContents.on('did-navigate', (_e, url) => bindDesktopUrl(url));
+    guestContents.once('destroyed', () => {
+      desktopFrameServer.unbindWebContents(guestContents.id);
+    });
+
+    if (!isSidePanel && !isIncognitoPartition(partition) && mainWindow && !mainWindow.isDestroyed()) {
+      extensionsManager.registerTabWebContents(partition, guestContents, mainWindow);
+    }
+
+    guestContents.on('before-input-event', (event, input) => {
+      if (
+        input.type === 'keyDown' &&
+        input.alt &&
+        input.shift &&
+        !input.control &&
+        !input.meta &&
+        input.key.toLowerCase() === 'c'
+      ) {
+        if (extensionsManager.triggerCommand('jnakhhjmpmoohbjgfccbccfoifnmbdjd', 'ask-muse', partition)) {
+          event.preventDefault();
+        }
+      }
+    });
+  });
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      input.alt &&
+      input.shift &&
+      !input.control &&
+      !input.meta &&
+      input.key.toLowerCase() === 'c'
+    ) {
+      if (extensionsManager.triggerCommand('jnakhhjmpmoohbjgfccbccfoifnmbdjd', 'ask-muse')) {
+        event.preventDefault();
+      }
+    }
   });
 
   mainWindow.on('maximize', () => emitToMain('fm:window-maximized', true));
   mainWindow.on('unmaximize', () => emitToMain('fm:window-maximized', false));
+  mainWindow.on('minimize', () => {
+    void desktopFrameServer.undockAll();
+  });
 
   mainWindow.on('closed', () => {
+    void desktopFrameServer.undockAll();
     mainWindow = null;
   });
 
@@ -402,9 +538,158 @@ function registerIpcHandlers(): void {
   ipcMain.handle('fm:is-window-maximized', () => {
     return mainWindow && !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false;
   });
+
+  // ── Chrome Extensions IPC ────────────────────────────────────────────────
+  ipcMain.handle('fm:ext-list', () => extensionsManager.listExtensions());
+  ipcMain.handle('fm:ext-install-webstore', (_event, urlOrId: string) =>
+    extensionsManager.installFromWebStore(urlOrId)
+  );
+  ipcMain.handle('fm:ext-install-file', () => extensionsManager.installFromArchiveFile());
+  ipcMain.handle('fm:ext-install-unpacked', () => extensionsManager.installUnpackedFolder());
+  ipcMain.handle(
+    'fm:ext-toggle',
+    (_event, payload: { extensionId: string; enabled: boolean }) =>
+      extensionsManager.toggleExtension(payload.extensionId, payload.enabled)
+  );
+  ipcMain.handle('fm:ext-remove', (_event, extensionId: string) =>
+    extensionsManager.removeExtension(extensionId)
+  );
+  ipcMain.handle('fm:ext-reload', (_event, extensionId: string) =>
+    extensionsManager.reloadExtension(extensionId)
+  );
+  ipcMain.handle(
+    'fm:ext-activate-action',
+    (
+      _event,
+      payload: {
+        extensionId: string;
+        partition: string;
+        webContentsId?: number;
+        anchorRect?: AnchorRect;
+      }
+    ) => extensionsManager.activateAction(payload)
+  );
+  ipcMain.handle(
+    'fm:ext-open-side-panel',
+    (_event, payload: { extensionId: string; partition: string; webContentsId?: number }) =>
+      extensionsManager.openSidePanel(payload)
+  );
+  ipcMain.handle(
+    'fm:ext-close-side-panel',
+    (_event, payload: { extensionId: string; partition: string }) =>
+      extensionsManager.closeSidePanel(payload)
+  );
+  ipcMain.handle(
+    'fm:ext-open-options',
+    (_event, payload: { extensionId: string; partition: string }) =>
+      extensionsManager.openOptionsPage(payload)
+  );
+  ipcMain.handle(
+    'fm:ext-sync-active-tab',
+    (_event, payload: { partition: string; webContentsId: number }) => {
+      extensionsManager.syncActiveTab(payload.partition, payload.webContentsId);
+    }
+  );
+  ipcMain.handle(
+    'fm:ext-resolve-created-tab',
+    (_event, payload: { requestId: string; webContentsId: number }) => {
+      extensionsManager.resolveCreatedTab(payload.requestId, payload.webContentsId);
+    }
+  );
+
+  // ── Desktop / Local Apps IPC ─────────────────────────────────────────────
+  ipcMain.handle('fm:desktop-pick-executable', () => desktopController.pickLocalExecutable());
+  ipcMain.handle('fm:desktop-list-windows', (_event, options?: { includeThumbnails?: boolean }) =>
+    desktopController.listWindows(options)
+  );
+  ipcMain.handle('fm:desktop-create-session', async (_event, config: DesktopAppLaunchConfig) => {
+    try {
+      const info = await desktopFrameServer.createOrUpdateSession(config);
+      return { ok: true, session: info };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal membuat sesi aplikasi desktop.',
+      };
+    }
+  });
+  ipcMain.handle('fm:desktop-get-session', (_event, sessionId: string) => {
+    const info = desktopFrameServer.getSessionInfo(sessionId);
+    return info ? { ok: true, session: info } : { ok: false, error: 'Sesi tidak ditemukan.' };
+  });
+  ipcMain.handle(
+    'fm:desktop-launch-session',
+    async (
+      _event,
+      payload: { sessionId: string; override?: Partial<DesktopAppLaunchConfig> }
+    ) => {
+      try {
+        const info = await desktopFrameServer.launchAndAttach(payload.sessionId, payload.override);
+        return { ok: true, session: info };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Gagal menjalankan aplikasi.',
+        };
+      }
+    }
+  );
+  ipcMain.handle(
+    'fm:desktop-attach-window',
+    async (
+      _event,
+      payload: {
+        sessionId: string;
+        target: { hwnd?: string; sourceId?: string; windowTitle?: string };
+      }
+    ) => {
+      try {
+        const info = await desktopFrameServer.attachWindow(payload.sessionId, payload.target);
+        return { ok: true, session: info };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Gagal menautkan jendela desktop.',
+        };
+      }
+    }
+  );
+  ipcMain.handle(
+    'fm:desktop-control-window',
+    (_event, payload: { sessionId: string; action: DesktopWindowAction }) =>
+      desktopFrameServer.controlSessionWindow(payload.sessionId, payload.action)
+  );
+  ipcMain.handle(
+    'fm:desktop-dock-session',
+    (_event, payload: { sessionId: string; bounds: WindowBounds | null }) => {
+      if (!payload.bounds) {
+        return desktopFrameServer.dockSession(payload.sessionId, null);
+      }
+      const winBounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentBounds() : null;
+      const screenBounds: WindowBounds = winBounds
+        ? {
+            x: winBounds.x + Math.round(payload.bounds.x),
+            y: winBounds.y + Math.round(payload.bounds.y),
+            width: Math.round(payload.bounds.width),
+            height: Math.round(payload.bounds.height),
+          }
+        : payload.bounds;
+      return desktopFrameServer.dockSession(payload.sessionId, screenBounds);
+    }
+  );
+  ipcMain.handle('fm:desktop-undock-all', async () => {
+    await desktopFrameServer.undockAll();
+    return { ok: true };
+  });
+  ipcMain.handle('fm:desktop-dispose-session', async (_event, sessionId: string) => {
+    await desktopFrameServer.disposeSession(sessionId);
+    return { ok: true };
+  });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  await desktopFrameServer.start();
+  await extensionsManager.init();
   registerIpcHandlers();
   createMainWindow();
 
@@ -413,6 +698,11 @@ app.whenReady().then(() => {
       createMainWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  desktopController.dispose();
+  desktopFrameServer.stop();
 });
 
 app.on('window-all-closed', () => {

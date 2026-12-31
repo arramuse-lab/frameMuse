@@ -1,4 +1,14 @@
-import type { DownloadAction, WindowControlAction } from '../../electron/types';
+import type {
+  AnchorRect,
+  DesktopAppLaunchConfig,
+  DesktopAppSessionInfo,
+  DesktopWindowAction,
+  DesktopWindowInfo,
+  DownloadAction,
+  InstalledExtensionInfo,
+  WindowBounds,
+  WindowControlAction,
+} from '../../electron/types';
 import { canOpenExternally } from './url';
 
 export const MOBILE_USER_AGENT_STRING =
@@ -32,7 +42,6 @@ export async function clearSiteStorage(
   if (window.frameMuse) {
     return window.frameMuse.clearSiteData({ partition, origin });
   }
-  // In pure web mode, browser sandbox prohibits deleting third-party origin cookies directly.
   return {
     ok: true,
     error: 'Pada mode Web, cache & cookies situs eksternal dikelola oleh browser utama Anda.',
@@ -62,6 +71,216 @@ export async function runDownloadAction(
 export async function runWindowControl(action: WindowControlAction): Promise<void> {
   if (window.frameMuse) {
     await window.frameMuse.windowControl(action);
+  }
+}
+
+// ── Chrome Extension Helpers ─────────────────────────────────────────────────
+
+export async function fetchInstalledExtensions(): Promise<InstalledExtensionInfo[]> {
+  if (!window.frameMuse) {
+    return [];
+  }
+  return window.frameMuse.listExtensions();
+}
+
+export async function installExtensionByWebStore(
+  urlOrId: string
+): Promise<{ ok: boolean; extension?: InstalledExtensionInfo; error?: string }> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Instalasi ekstensi Chrome Web Store tersedia pada aplikasi desktop Electron frameMuse.',
+    };
+  }
+  return window.frameMuse.installExtensionFromWebStore(urlOrId);
+}
+
+export async function installExtensionArchiveFile(): Promise<{
+  ok: boolean;
+  canceled?: boolean;
+  extension?: InstalledExtensionInfo;
+  error?: string;
+}> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Instalasi paket .CRX/.ZIP tersedia pada aplikasi desktop Electron frameMuse.',
+    };
+  }
+  return window.frameMuse.installExtensionFromFile();
+}
+
+export async function installExtensionUnpackedFolder(): Promise<{
+  ok: boolean;
+  canceled?: boolean;
+  extension?: InstalledExtensionInfo;
+  error?: string;
+}> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Memuat folder ekstensi unpacked tersedia pada aplikasi desktop Electron frameMuse.',
+    };
+  }
+  return window.frameMuse.installExtensionUnpacked();
+}
+
+export async function setExtensionEnabled(
+  extensionId: string,
+  enabled: boolean
+): Promise<{ ok: boolean; extension?: InstalledExtensionInfo; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.toggleExtension(extensionId, enabled);
+}
+
+export async function uninstallExtensionById(
+  extensionId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.removeExtension(extensionId);
+}
+
+export async function reloadExtensionById(
+  extensionId: string
+): Promise<{ ok: boolean; extension?: InstalledExtensionInfo; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.reloadExtension(extensionId);
+}
+
+export async function triggerExtensionAction(payload: {
+  extensionId: string;
+  partition: string;
+  webContentsId?: number;
+  anchorRect?: AnchorRect;
+}): Promise<{ ok: boolean; opened?: 'side-panel' | 'popup' | 'clicked'; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Ekstensi Chrome hanya dapat dijalankan pada mode Desktop Electron.' };
+  }
+  return window.frameMuse.activateExtensionAction(payload);
+}
+
+export async function openExtensionSidePanelView(payload: {
+  extensionId: string;
+  partition: string;
+  webContentsId?: number;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Side Panel ekstensi tersedia pada mode Desktop Electron.' };
+  }
+  return window.frameMuse.openExtensionSidePanel(payload);
+}
+
+export async function notifyExtensionSidePanelClosed(payload: {
+  extensionId: string;
+  partition: string;
+}): Promise<void> {
+  if (window.frameMuse) {
+    await window.frameMuse.closeExtensionSidePanel(payload);
+  }
+}
+
+export async function getExtensionOptionsUrl(payload: {
+  extensionId: string;
+  partition: string;
+}): Promise<{ ok: boolean; url?: string; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.openExtensionOptions(payload);
+}
+
+export function syncActiveExtensionTab(partition: string, webContentsId: number): void {
+  if (window.frameMuse) {
+    void window.frameMuse.syncActiveTabForExtensions({ partition, webContentsId });
+  }
+}
+
+export function resolveExtensionNewTab(requestId: string, webContentsId: number): void {
+  if (window.frameMuse) {
+    void window.frameMuse.resolveExtensionCreatedTab({ requestId, webContentsId });
+  }
+}
+
+// ── Desktop / Local App Helpers ──────────────────────────────────────────────
+
+export async function pickLocalExecutableFile(): Promise<{
+  ok: boolean;
+  canceled?: boolean;
+  path?: string;
+  name?: string;
+}> {
+  if (!window.frameMuse) {
+    return { ok: false, canceled: true };
+  }
+  return window.frameMuse.pickLocalExecutable();
+}
+
+export async function fetchOpenDesktopWindows(
+  includeThumbnails = true
+): Promise<DesktopWindowInfo[]> {
+  if (!window.frameMuse) {
+    return [];
+  }
+  return window.frameMuse.listDesktopWindows({ includeThumbnails });
+}
+
+export async function startDesktopAppSession(
+  config: DesktopAppLaunchConfig
+): Promise<{ ok: boolean; session?: DesktopAppSessionInfo; error?: string }> {
+  if (!window.frameMuse) {
+    return {
+      ok: false,
+      error: 'Menjalankan dan membingkai aplikasi desktop lokal memerlukan versi Desktop Electron.',
+    };
+  }
+  return window.frameMuse.createDesktopAppSession(config);
+}
+
+export async function launchDesktopSession(
+  sessionId: string,
+  override?: Partial<DesktopAppLaunchConfig>
+): Promise<{ ok: boolean; session?: DesktopAppSessionInfo; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.launchDesktopAppInSession(sessionId, override);
+}
+
+export async function controlDesktopWindow(
+  sessionId: string,
+  action: DesktopWindowAction
+): Promise<{ ok: boolean; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.controlDesktopSessionWindow(sessionId, action);
+}
+
+export async function dockDesktopSessionToRect(
+  sessionId: string,
+  bounds: WindowBounds | null
+): Promise<{ ok: boolean; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan runtime Electron.' };
+  }
+  return window.frameMuse.dockDesktopSession(sessionId, bounds);
+}
+
+export function undockAllDesktopWindows(): void {
+  if (window.frameMuse) {
+    void window.frameMuse.undockAllDesktopSessions();
+  }
+}
+
+export function disposeDesktopSession(sessionId: string): void {
+  if (window.frameMuse) {
+    void window.frameMuse.disposeDesktopAppSession(sessionId);
   }
 }
 

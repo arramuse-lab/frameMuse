@@ -57,19 +57,29 @@ frameMuse/
 
 ## Cara Kerja Mekanisme Frame & Batasan Teknis
 
-1. **Mode Desktop (Electron `<webview>`)**
+1. **Mode Desktop (Electron 45 `<webview>`)**
    - Setiap tab web eksternal dimuat di dalam elemen `<webview>` yang menggunakan proses Chromium terpisah (setara navigasi *top-level*), sehingga situs dengan header `X-Frame-Options: DENY/SAMEORIGIN` maupun `Content-Security-Policy: frame-ancestors` tetap dapat dimuat secara penuh.
    - Main process mengunci setiap `<webview>` melalui event `will-attach-webview`: memaksa `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, `webSecurity: true`, menghapus `preload` eksternal, dan memvalidasi URL serta nama `partition`.
    - **Isolasi Sesi Multi-Akun**: setiap workspace memiliki `partition` sendiri (`persist:ws-default`, `persist:ws-work`, `persist:ws-personal`). Tab Privat memakai partition memori tanpa prefiks `persist:` (`incognito-*`) sehingga cookies, cache, dan riwayat tidak pernah ditulis ke disk.
-   - **Pop-up & OAuth**: `setWindowOpenHandler` mengarahkan tautan `target="_blank"` ke tab baru di dalam aplikasi, namun tetap mengizinkan popupLogin/OAuth (seperti Google, GitHub, Microsoft, Auth0, atau URL `client_id` + `redirect_uri`) sebagai jendela anak terisolasi agar callback `window.opener` berfungsi.
-   - **Download & Tracker Blocker**: `session.on('will-download')` melacak progres unduhan dengan aksi pause/resume/cancel/buka file/tampilkan di folder. `webRequest.onBeforeRequest` memblokir sub-request ke daftar domain iklan/tracker dasar ketika diaktifkan.
+   - **Pop-up & OAuth**: `setWindowOpenHandler` mengarahkan tautan `target="_blank"` ke tab baru di dalam aplikasi, namun tetap mengizinkan popup login/OAuth (Google, GitHub, Microsoft, Auth0, Meta/Muse, atau URL `client_id` + `redirect_uri`) sebagai jendela anak terisolasi agar callback `window.opener` berfungsi.
+   - **Download & Tracker Blocker**: `session.on('will-download')` melacak progres unduhan dengan aksi pause/resume/cancel/buka file/tampilkan di folder. `webRequest` memblokir sub-request ke daftar domain iklan/tracker dasar sekaligus meneruskan event jaringan ke ekstensi Chrome (`declarativeNetRequest` / `webRequest`).
 
-2. **Mode Web Murni (`<iframe>` Fallback)**
+2. **Frame Aplikasi Desktop & Lokal (Jalankan & Kontrol Aplikasi Apa Pun di Dalam Tab)**
+   - Mendukung penambahan dan pembukaan langsung path aplikasi lokal apa pun seperti `C:\Program Files (x86)\vMix\vMix64.exe`, `OBS`, `Notepad`, `Excel`, dll. (baik lewat dialog **Tambah Aplikasi Kustom**, **Panel Aplikasi Desktop**, maupun langsung di **Omnibox**), serta menautkan jendela desktop yang sedang terbuka di komputer.
+   - **Mode Frame Interaktif (Default)**: Menjalankan aplikasi lokal dan menampilkannya langsung di dalam tab `<webview>` berbasis loopback lokal (`127.0.0.1`) melalui streaming jendela (`desktopCapturer` + fallback `PrintWindow` Windows), lengkap dengan **Per-Monitor DPI Awareness V2**, penerusan klik mouse (kiri/kanan/ganda/scroll), **geser (*drag*) untuk slider/fader**, penangkap ketikan & teks CDP (`Input.insertText` + `keydown` + tempel global), kontrol jendela (Fokus, Maximize, Minimize, Tutup, Mulai Ulang), serta kompatibel penuh dengan ekstensi Chrome (seperti agen AI **Muse dari Meta** yang dapat melihat dan mengontrol tab).
+   - **Inspektor & Overlay Elemen UI Universal (Windows UI Automation)**: Tombol **Elemen UI** memindai tombol, menu, tab, slider, dan kolom input asli dari aplikasi desktop Windows apa pun melalui `UIAutomationClient`, menampilkannya dalam daftar pencarian maupun overlay hotspot transparan yang selaras dengan layar aplikasi sehingga **Muse dari Meta** dapat membaca label kontrol asli dan mengkliknya secara presisi.
+   - **Mode Dock Native (Windows)**: Menyelaraskan posisi jendela aplikasi OS langsung ke area viewport tab secara otomatis dan melepasnya kembali dengan aman saat berpindah tab, membuka panel/modal, atau menutup aplikasi.
+
+3. **Dukungan Ekstensi & Plugin Chrome (Manifest V3, CRX3, Side Panel)**
+   - Ditenagai **Electron 45 (Chromium 156)** dan `@p2plabs/peersky-chrome-extensions` yang mendukung API ekstensi modern (`chrome.sidePanel`, `chrome.tabs`, `chrome.tabGroups`, `chrome.debugger`, `chrome.scripting`, `chrome.commands`, `chrome.declarativeNetRequest`, `chrome.storage`, `chrome.alarms`, `chrome.contextMenus`, `chrome.action`, `chrome.webNavigation`, `chrome.cookies`).
+   - Dapat memasang langsung ekstensi dari tautan **Chrome Web Store** (termasuk **Muse dari Meta**: `https://chromewebstore.google.com/detail/jnakhhjmpmoohbjgfccbccfoifnmbdjd`) — otomatis mengunduh paket CRX3 resmi, mempertahankan ID ekstensi asli dari kunci publik tanda tangan CRX3, membukanya di **Extension Side Panel** bawaan `frameMuse` (termasuk pintasan `Alt+Shift+C`), serta mendukung instalasi berkas `.crx`/`.zip` dan folder *unpacked*.
+
+4. **Mode Web Murni (`<iframe>` Fallback)**
    - Saat dibuka di browser biasa (tanpa Electron), aplikasi otomatis memakai `<iframe>` dengan atribut `sandbox` ketat dan banner informatif bila situs tujuan memblokir penyematan karena `X-Frame-Options` atau `CSP frame-ancestors`, lengkap dengan tombol **Buka di tab baru**.
-   - Pada mode Web, manajemen cookies/cache lintas domain, download manager native, serta pemblokiran tracker tingkat jaringan dikelola oleh browser utama pengguna.
+   - Kontrol aplikasi lokal dan instalasi ekstensi Chrome tersedia penuh pada versi desktop Electron (`npm run electron:dev` atau installer Windows `.exe`).
 
-3. **Keamanan Inti**
-   - Skema berbahaya (`javascript:`, `vbscript:`, `file:`, `data:`, `chrome:`, `electron:`) ditolak di parser Omnibox (`src/utils/url.ts`) maupun di main process (`electron/security.ts`).
+5. **Keamanan Inti**
+   - Skema web berbahaya (`javascript:`, `vbscript:`, `file:`, `data:`, `chrome:`, `electron:`) ditolak di parser Omnibox (`src/utils/url.ts`) maupun di main process (`electron/security.ts`). Halaman `chrome-extension://` hanya diizinkan untuk ekstensi yang benar-benar terpasang di sesi workspace aktif.
    - Koneksi `http://` memunculkan strip peringatan amber di bawah bilah alamat.
    - Kesalahan sertifikat SSL dicegat oleh `certificate-error` dan ditampilkan di `ErrorPage`.
 

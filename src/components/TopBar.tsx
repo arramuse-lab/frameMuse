@@ -5,9 +5,11 @@ import {
   Globe,
   Loader2,
   Minus,
+  Monitor,
   Pin,
   PinOff,
   Plus,
+  Puzzle,
   Square,
   Volume2,
   VolumeX,
@@ -17,8 +19,20 @@ import { useBrowserStore } from '../store/useBrowserStore';
 import type { Tab } from '../types/browser';
 import { isElectronRuntime, runWindowControl } from '../utils/runtime';
 import { modKeyLabel } from '../utils/shortcuts';
-import { getInternalRouteKey } from '../utils/url';
+import { getInternalRouteKey, isDesktopAppUrl, isExtensionUrl } from '../utils/url';
 import { AppIcon } from './AppIcon';
+
+const TAB_GROUP_COLORS: Record<string, string> = {
+  blue: '#2563eb',
+  cyan: '#0891b2',
+  green: '#16a34a',
+  grey: '#64748b',
+  orange: '#ea580c',
+  pink: '#db2777',
+  purple: '#7c3aed',
+  red: '#dc2626',
+  yellow: '#ca8a04',
+};
 
 interface ContextMenuState {
   tabId: string;
@@ -35,6 +49,12 @@ function TabGlyph({ tab }: { tab: Tab }) {
   if (tab.isIncognito) {
     return <EyeOff className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />;
   }
+  if (isDesktopAppUrl(tab.url)) {
+    return <Monitor className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />;
+  }
+  if (isExtensionUrl(tab.url)) {
+    return <Puzzle className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />;
+  }
   const internalKey = getInternalRouteKey(tab.url);
   if (internalKey === 'app/docs') {
     return <AppIcon name="file-text" className="w-3.5 h-3.5 shrink-0 text-[var(--fg-secondary)]" />;
@@ -47,6 +67,9 @@ function TabGlyph({ tab }: { tab: Tab }) {
   }
   if (internalKey === 'app/notes') {
     return <AppIcon name="check-square" className="w-3.5 h-3.5 shrink-0 text-[var(--fg-secondary)]" />;
+  }
+  if (internalKey === 'extensions') {
+    return <Puzzle className="w-3.5 h-3.5 shrink-0 text-[var(--fg-secondary)]" />;
   }
   if (tab.favicon && !imgFailed) {
     return (
@@ -192,8 +215,25 @@ export function TopBar() {
                   : 'border-transparent bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)]/65 hover:text-[var(--fg-primary)]',
                 isDropTarget ? 'border-l-2 border-l-[var(--accent)]' : '',
               ].join(' ')}
+              style={
+                tab.tabGroup
+                  ? {
+                      borderTopWidth: '2px',
+                      borderTopColor: TAB_GROUP_COLORS[tab.tabGroup.color] ?? '#2563eb',
+                    }
+                  : undefined
+              }
             >
-              {!tab.isIncognito && ws && !tab.isPinned ? (
+              {tab.tabGroup && !tab.isPinned ? (
+                <span
+                  className="max-w-[60px] shrink-0 truncate rounded px-1 py-0.5 text-[9px] font-semibold text-white"
+                  style={{
+                    backgroundColor: TAB_GROUP_COLORS[tab.tabGroup.color] ?? '#2563eb',
+                  }}
+                >
+                  {tab.tabGroup.title || 'Grup'}
+                </span>
+              ) : !tab.isIncognito && ws && !tab.isPinned ? (
                 <span
                   className="h-1.5 w-1.5 shrink-0 rounded-full opacity-75"
                   style={{ backgroundColor: ws.color }}

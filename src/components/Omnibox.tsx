@@ -16,6 +16,7 @@ import {
   Monitor,
   MoreHorizontal,
   PanelLeft,
+  Puzzle,
   RotateCw,
   Search,
   Settings,
@@ -34,6 +35,7 @@ import {
   clearSiteStorage,
   isElectronRuntime,
   openExternalUrl,
+  triggerExtensionAction,
 } from '../utils/runtime';
 import {
   canOpenExternally,
@@ -67,6 +69,7 @@ export function Omnibox() {
   const activePanel = useBrowserStore((s) => s.activePanel);
   const omniboxFocusTick = useBrowserStore((s) => s.omniboxFocusTick);
   const blockedTrackerCount = useBrowserStore((s) => s.blockedTrackerCount);
+  const extensions = useBrowserStore((s) => s.extensions);
 
   const navigateTab = useBrowserStore((s) => s.navigateTab);
   const goBack = useBrowserStore((s) => s.goBack);
@@ -85,6 +88,7 @@ export function Omnibox() {
   const pushToast = useBrowserStore((s) => s.pushToast);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const enabledExtensions = extensions.filter((e) => e.enabled);
 
   const [inputValue, setInputValue] = useState(formatUrlForDisplay(activeTab.url));
   const [isFocused, setIsFocused] = useState(false);
@@ -135,7 +139,16 @@ export function Omnibox() {
 
     if (q) {
       const parsed = parseOmniboxInput(inputValue, settings.searchEngine);
-      if (parsed.mode === 'url' || parsed.mode === 'internal') {
+      if (parsed.mode === 'desktop-app') {
+        items.push({
+          id: 'direct-desktop',
+          kind: 'app',
+          title: `Jalankan & bingkai "${parsed.displayLabel}"`,
+          subtitle: parsed.desktopApp?.executablePath ?? parsed.url,
+          url: parsed.url,
+          rawAction: inputValue.trim(),
+        });
+      } else if (parsed.mode === 'url' || parsed.mode === 'internal') {
         items.push({
           id: 'direct-url',
           kind: 'direct',
@@ -314,6 +327,10 @@ export function Omnibox() {
                   ? 'Koneksi terenkripsi HTTPS'
                   : security === 'insecure'
                   ? 'Koneksi HTTP tidak aman'
+                  : security === 'desktop-app'
+                  ? 'Frame Aplikasi Desktop Lokal'
+                  : security === 'extension'
+                  ? 'Halaman Ekstensi Chrome'
                   : security === 'internal'
                   ? 'Halaman internal frameMuse'
                   : 'Alamat tidak aman atau tidak valid'
@@ -324,6 +341,10 @@ export function Omnibox() {
                 <Lock className="w-3.5 h-3.5 text-[var(--success)]" />
               ) : security === 'insecure' ? (
                 <AlertTriangle className="w-3.5 h-3.5 text-[var(--warning)]" />
+              ) : security === 'desktop-app' ? (
+                <Monitor className="w-3.5 h-3.5 text-[var(--accent)]" />
+              ) : security === 'extension' ? (
+                <Puzzle className="w-3.5 h-3.5 text-[var(--accent)]" />
               ) : security === 'blocked' || security === 'invalid' ? (
                 <ShieldAlert className="w-3.5 h-3.5 text-[var(--danger)]" />
               ) : (
@@ -332,7 +353,7 @@ export function Omnibox() {
             </span>
 
             <label htmlFor="omnibox-input" className="sr-only">
-              Bilah alamat dan pencarian
+              Bilah alamat, aplikasi lokal, dan pencarian
             </label>
             <input
               ref={inputRef}
@@ -368,7 +389,7 @@ export function Omnibox() {
                   inputRef.current?.blur();
                 }
               }}
-              placeholder={`Ketik URL atau cari di ${engineLabel}...`}
+              placeholder={`Ketik URL, path aplikasi (C:\\...), atau cari di ${engineLabel}...`}
               className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
             />
 
@@ -454,6 +475,87 @@ export function Omnibox() {
 
         {/* Right Quick Action Group */}
         <div className="flex shrink-0 items-center gap-0.5">
+          {/* Installed Chrome Extension Toolbar Icons */}
+          {enabledExtensions.length > 0 ? (
+            <div className="mr-0.5 flex items-center gap-0.5 border-r border-[var(--border-hairline)] pr-1.5">
+              {enabledExtensions.slice(0, 6).map((ext) => (
+                <button
+                  key={ext.id}
+                  type="button"
+                  title={`${ext.name} — Klik untuk membuka ${ext.hasSidePanel ? 'Side Panel' : 'ekstensi'}`}
+                  aria-label={`Buka ekstensi ${ext.name}`}
+                  onClick={async (e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const res = await triggerExtensionAction({
+                      extensionId: ext.id,
+                      partition: activeTab.partition,
+                      webContentsId: activeTab.webContentsId,
+                      anchorRect: {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                      },
+                    });
+                    if (!res.ok && res.error) {
+                      pushToast(res.error, 'error');
+                    }
+                  }}
+                  className="fm-transition fm-pressable flex h-8 w-8 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)]"
+                >
+                  {ext.iconDataUrl ? (
+                    <img
+                      src={ext.iconDataUrl}
+                      alt={ext.name}
+                      className="h-4 w-4 rounded-[3px] object-cover"
+                    />
+                  ) : (
+                    <Puzzle className="w-4 h-4 text-[var(--accent)]" />
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {/* Desktop & Local Apps Panel */}
+          <button
+            type="button"
+            id="btn-desktop-apps"
+            onClick={() => togglePanel('desktop-apps')}
+            title="Aplikasi Desktop & Jendela Lokal"
+            aria-label="Buka panel aplikasi desktop dan jendela lokal"
+            aria-pressed={activePanel === 'desktop-apps'}
+            className={`fm-transition fm-pressable flex h-8 w-8 items-center justify-center rounded-[6px] ${
+              activePanel === 'desktop-apps'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <Monitor className="w-4 h-4" />
+          </button>
+
+          {/* Chrome Extensions Manager */}
+          <button
+            type="button"
+            id="btn-extensions"
+            onClick={() => togglePanel('extensions')}
+            title="Ekstensi & Plugin Chrome (Muse, CRX, Web Store)"
+            aria-label="Buka manajer ekstensi Chrome"
+            aria-pressed={activePanel === 'extensions'}
+            className={`fm-transition fm-pressable relative flex h-8 w-8 items-center justify-center rounded-[6px] ${
+              activePanel === 'extensions'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <Puzzle className="w-4 h-4" />
+            {enabledExtensions.length > 0 ? (
+              <span className="tabular-nums absolute right-0.5 top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[9px] font-semibold text-[var(--accent-fg)]">
+                {enabledExtensions.length}
+              </span>
+            ) : null}
+          </button>
+
           {/* Zoom Popover */}
           <div ref={zoomRef} className="relative hidden sm:block">
             <button
@@ -596,6 +698,33 @@ export function Omnibox() {
                     Mobile
                   </button>
                 </div>
+
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    togglePanel('desktop-apps');
+                    setMenuOpen(false);
+                  }}
+                  className="fm-transition flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left hover:bg-[var(--bg-subtle)]"
+                >
+                  <Monitor className="w-3.5 h-3.5 text-[var(--fg-muted)]" />
+                  Aplikasi Desktop & Lokal
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    togglePanel('extensions');
+                    setMenuOpen(false);
+                  }}
+                  className="fm-transition flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left hover:bg-[var(--bg-subtle)]"
+                >
+                  <Puzzle className="w-3.5 h-3.5 text-[var(--fg-muted)]" />
+                  Ekstensi & Plugin Chrome
+                </button>
 
                 <div className="my-1 border-t border-[var(--border-hairline)]" />
 

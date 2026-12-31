@@ -1,23 +1,49 @@
 import { useEffect, useRef, useState } from 'react';
-import { ExternalLink, Info, Minimize2, Smartphone, X } from 'lucide-react';
+import {
+  Download,
+  ExternalLink,
+  Info,
+  Loader2,
+  Minimize2,
+  Monitor,
+  PanelRight,
+  Puzzle,
+  Smartphone,
+  X,
+} from 'lucide-react';
 import { HOME_URL, SETTINGS_URL } from '../data/seed';
 import { useBrowserStore } from '../store/useBrowserStore';
 import type { Tab } from '../types/browser';
 import type { ElectronWebviewElement } from '../vite-env';
 import {
+  installExtensionByWebStore,
   isElectronRuntime,
   MOBILE_USER_AGENT_STRING,
+  openExtensionSidePanelView,
   openExternalUrl,
+  resolveExtensionNewTab,
+  startDesktopAppSession,
+  syncActiveExtensionTab,
 } from '../utils/runtime';
-import { extractDomain, isInternalUrl } from '../utils/url';
+import {
+  EXTENSIONS_URL,
+  extractChromeWebStoreId,
+  extractDomain,
+  isDesktopAppUrl,
+  isInternalUrl,
+  parseDesktopAppUrl,
+} from '../utils/url';
 import { BuiltInAppView } from './BuiltInAppView';
 import { ErrorPage } from './ErrorPage';
+import { ExtensionsPanel } from './ExtensionsPanel';
 import { FindInPageBar } from './FindInPageBar';
 import { HomeLauncher } from './HomeLauncher';
 import { SettingsPanel } from './SettingsPanel';
 
 interface ElectronWebviewFrameProps {
   tab: Tab;
+  srcUrl: string;
+  isDesktopFrame: boolean;
   isActive: boolean;
 }
 
@@ -58,10 +84,11 @@ function mapElectronError(errorCode: number, errorDescription: string, url: stri
   };
 }
 
-function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
+function ElectronWebviewFrame({ tab, srcUrl, isDesktopFrame, isActive }: ElectronWebviewFrameProps) {
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
-  const lastLoadedUrlRef = useRef<string>(tab.url);
+  const lastLoadedUrlRef = useRef<string>(srcUrl);
   const lastReloadTokenRef = useRef<number>(tab.reloadToken);
+  const resolvedRequestIdRef = useRef<string | undefined>(undefined);
 
   const find = useBrowserStore((s) => s.find);
   const setTabLoading = useBrowserStore((s) => s.setTabLoading);
@@ -69,6 +96,7 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
   const setTabError = useBrowserStore((s) => s.setTabError);
   const setTabAudible = useBrowserStore((s) => s.setTabAudible);
   const setFindMatches = useBrowserStore((s) => s.setFindMatches);
+  const setTabWebContentsId = useBrowserStore((s) => s.setTabWebContentsId);
 
   useEffect(() => {
     const el = webviewRef.current;
@@ -76,15 +104,45 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
       return;
     }
 
+    const syncWebContentsIdentity = () => {
+      try {
+        const wcId = el.getWebContentsId();
+        if (typeof wcId === 'number' && wcId > 0) {
+          setTabWebContentsId(tab.id, wcId);
+          if (
+            tab.extensionCreateRequestId &&
+            resolvedRequestIdRef.current !== tab.extensionCreateRequestId
+          ) {
+            resolvedRequestIdRef.current = tab.extensionCreateRequestId;
+            resolveExtensionNewTab(tab.extensionCreateRequestId, wcId);
+          }
+          if (isActive && !tab.isIncognito) {
+            syncActiveExtensionTab(tab.partition, wcId);
+          }
+        }
+      } catch {
+        // WebContents not ready yet; will retry on dom-ready.
+      }
+    };
+
+    const onDomReady = () => {
+      syncWebContentsIdentity();
+    };
     const onStartLoading = () => setTabLoading(tab.id, true);
-    const onStopLoading = () => setTabLoading(tab.id, false);
+    const onStopLoading = () => {
+      setTabLoading(tab.id, false);
+      syncWebContentsIdentity();
+    };
     const onTitleUpdated = (event: Event) => {
       const titleEvent = event as CustomEvent & { title?: string };
       if (titleEvent.title) {
-        setTabMeta(tab.id, { title: titleEvent.title });
+        setTabMeta(tab.id, { title: titleEvent.title.replace(/\s+—\s+frameMuse$/i, '') });
       }
     };
     const onFaviconUpdated = (event: Event) => {
+      if (isDesktopFrame) {
+        return;
+      }
       const faviconEvent = event as CustomEvent & { favicons?: string[] };
       const first = faviconEvent.favicons?.[0];
       if (first) {
@@ -96,7 +154,10 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
       if (navEvent.url) {
         lastLoadedUrlRef.current = navEvent.url;
         setTabError(tab.id, null);
-        setTabMeta(tab.id, { url: navEvent.url, recordInHistory: true });
+        // Keep desktop-app tabs displaying their logical app URL in Omnibox & History.
+        if (!isDesktopFrame) {
+          setTabMeta(tab.id, { url: navEvent.url, recordInHistory: true });
+        }
       }
     };
     const onFailLoad = (event: Event) => {
@@ -126,6 +187,7 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
       }
     };
 
+    el.addEventListener('dom-ready', onDomReady);
     el.addEventListener('did-start-loading', onStartLoading);
     el.addEventListener('did-stop-loading', onStopLoading);
     el.addEventListener('page-title-updated', onTitleUpdated);
@@ -138,6 +200,7 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
     el.addEventListener('found-in-page', onFoundInPage);
 
     return () => {
+      el.removeEventListener('dom-ready', onDomReady);
       el.removeEventListener('did-start-loading', onStartLoading);
       el.removeEventListener('did-stop-loading', onStopLoading);
       el.removeEventListener('page-title-updated', onTitleUpdated);
@@ -149,7 +212,39 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
       el.removeEventListener('media-paused', onMediaPause);
       el.removeEventListener('found-in-page', onFoundInPage);
     };
-  }, [tab.id, tab.url, setFindMatches, setTabAudible, setTabError, setTabLoading, setTabMeta]);
+  }, [
+    tab.id,
+    tab.url,
+    tab.partition,
+    tab.isIncognito,
+    tab.extensionCreateRequestId,
+    isDesktopFrame,
+    isActive,
+    setFindMatches,
+    setTabAudible,
+    setTabError,
+    setTabLoading,
+    setTabMeta,
+    setTabWebContentsId,
+  ]);
+
+  useEffect(() => {
+    if (!isActive || tab.isIncognito) {
+      return;
+    }
+    const el = webviewRef.current;
+    if (!el) {
+      return;
+    }
+    try {
+      const wcId = el.getWebContentsId();
+      if (typeof wcId === 'number' && wcId > 0) {
+        syncActiveExtensionTab(tab.partition, wcId);
+      }
+    } catch {
+      // Guest webContents not yet attached.
+    }
+  }, [isActive, tab.partition, tab.isIncognito]);
 
   useEffect(() => {
     const el = webviewRef.current;
@@ -169,9 +264,9 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
     if (!el) {
       return;
     }
-    if (tab.url !== lastLoadedUrlRef.current) {
-      lastLoadedUrlRef.current = tab.url;
-      void el.loadURL(tab.url).catch(() => {
+    if (srcUrl !== lastLoadedUrlRef.current) {
+      lastLoadedUrlRef.current = srcUrl;
+      void el.loadURL(srcUrl).catch(() => {
         // Error surfaced via did-fail-load handler.
       });
     } else if (tab.reloadToken !== lastReloadTokenRef.current) {
@@ -182,7 +277,7 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
         // Ignore reload if guest is not yet ready.
       }
     }
-  }, [tab.url, tab.reloadToken]);
+  }, [srcUrl, tab.reloadToken]);
 
   useEffect(() => {
     const el = webviewRef.current;
@@ -205,19 +300,171 @@ function ElectronWebviewFrame({ tab, isActive }: ElectronWebviewFrameProps) {
   }, [isActive, find.isOpen, find.query, find.requestId, find.forward, find.matchCase]);
 
   const userAgent =
-    tab.userAgentMode === 'mobile' ? MOBILE_USER_AGENT_STRING : undefined;
+    !isDesktopFrame && tab.userAgentMode === 'mobile' ? MOBILE_USER_AGENT_STRING : undefined;
 
   return (
     <webview
       ref={(node) => {
         webviewRef.current = node as unknown as ElectronWebviewElement | null;
       }}
-      src={tab.url}
+      src={srcUrl}
       partition={tab.partition}
       useragent={userAgent}
       allowpopups
-      className={`h-full w-full border-0 bg-white ${isActive ? 'flex' : 'hidden'}`}
+      className={`h-full w-full border-0 ${isDesktopFrame ? 'bg-[#0b0d10]' : 'bg-white'} ${
+        isActive ? 'flex' : 'hidden'
+      }`}
     />
+  );
+}
+
+function DesktopAppFallbackView({ tab }: { tab: Tab }) {
+  const parsed = parseDesktopAppUrl(tab.url);
+  const openAppModal = useBrowserStore((s) => s.openAppModal);
+  const setTabLoading = useBrowserStore((s) => s.setTabLoading);
+
+  useEffect(() => {
+    setTabLoading(tab.id, false);
+  }, [tab.id, tab.url, setTabLoading]);
+
+  return (
+    <div className="flex h-full w-full items-center justify-center bg-[var(--bg-canvas)] p-6">
+      <div className="fm-enter w-full max-w-[540px] rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-sm)]">
+        <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent)]">
+          <Monitor className="w-5 h-5" />
+        </div>
+        <h1 className="font-display text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)]">
+          {parsed?.name || tab.title || 'Aplikasi Desktop Lokal'}
+        </h1>
+        <p className="mt-2 text-[13px] leading-[1.6] text-[var(--fg-secondary)]">
+          Tab ini terhubung ke aplikasi desktop lokal. Pada aplikasi desktop Electron{' '}
+          <strong className="font-medium text-[var(--fg-primary)]">frameMuse</strong>, tab ini akan
+          otomatis menjalankan berkas aplikasi, menampilkan tampilan langsungnya di dalam frame tab,
+          meneruskan klik/keyboard, dan dapat dikontrol juga oleh plugin Chrome seperti Muse dari Meta.
+        </p>
+
+        {parsed?.executablePath ? (
+          <div className="mt-4 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[12px] text-[var(--fg-primary)] break-all">
+            {parsed.executablePath}
+            {parsed.args ? ` ${parsed.args}` : ''}
+          </div>
+        ) : null}
+
+        <div className="mt-5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openAppModal(null)}
+            className="fm-transition rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[12px] font-medium text-[var(--fg-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            Kelola Aplikasi Desktop
+          </button>
+          <span className="text-[11px] text-[var(--fg-muted)]">
+            Jalankan <code className="font-mono">npm run electron:dev</code> atau installer Windows{' '}
+            <code className="font-mono">.exe</code> untuk kontrol native.
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ChromeWebStoreBanner({ tab }: { tab: Tab }) {
+  const extensions = useBrowserStore((s) => s.extensions);
+  const pushToast = useBrowserStore((s) => s.pushToast);
+  const togglePanel = useBrowserStore((s) => s.togglePanel);
+  const [installing, setInstalling] = useState(false);
+
+  const webStoreId = extractChromeWebStoreId(tab.url);
+  if (!webStoreId) {
+    return null;
+  }
+
+  const installed = extensions.find((e) => e.id === webStoreId);
+  const isElectron = isElectronRuntime();
+
+  const handleInstall = async () => {
+    setInstalling(true);
+    const res = await installExtensionByWebStore(tab.url);
+    setInstalling(false);
+    if (res.ok && res.extension) {
+      pushToast(`Ekstensi "${res.extension.name}" berhasil dipasang ke frameMuse.`, 'success');
+      if (res.extension.hasSidePanel) {
+        await openExtensionSidePanelView({
+          extensionId: res.extension.id,
+          partition: tab.partition,
+          webContentsId: tab.webContentsId,
+        });
+      }
+    } else {
+      pushToast(res.error ?? 'Gagal memasang ekstensi dari Chrome Web Store.', 'error');
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--accent-soft)] px-3.5 py-2 text-[12px] text-[var(--fg-primary)]"
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <Puzzle className="w-4 h-4 shrink-0 text-[var(--accent)]" />
+        <span className="truncate">
+          {installed ? (
+            <>
+              Ekstensi <strong className="font-semibold">{installed.name}</strong> sudah terpasang di frameMuse.
+            </>
+          ) : (
+            <>
+              Ekstensi Chrome Web Store terdeteksi (
+              <code className="font-mono text-[11px]">{webStoreId}</code>). Pasang langsung ke frameMuse.
+            </>
+          )}
+        </span>
+      </span>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        {installed ? (
+          <>
+            {installed.hasSidePanel ? (
+              <button
+                type="button"
+                onClick={() =>
+                  void openExtensionSidePanelView({
+                    extensionId: installed.id,
+                    partition: tab.partition,
+                    webContentsId: tab.webContentsId,
+                  })
+                }
+                className="fm-transition fm-pressable inline-flex items-center gap-1.5 rounded-[6px] bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-[var(--accent-fg)]"
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                Buka Side Panel
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => togglePanel('extensions')}
+              className="fm-transition rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-primary)] hover:bg-[var(--bg-subtle)]"
+            >
+              Kelola Ekstensi
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={!isElectron || installing}
+            onClick={() => void handleInstall()}
+            className="fm-transition fm-pressable inline-flex items-center gap-1.5 rounded-[6px] bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-[var(--accent-fg)] disabled:opacity-50"
+          >
+            {installing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {installing ? 'Memasang...' : 'Pasang ke frameMuse'}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -315,7 +562,7 @@ function WebIframeFallback({ tab }: { tab: Tab }) {
 function useInternalFindInPage(containerRef: React.RefObject<HTMLDivElement | null>, activeTab: Tab) {
   const find = useBrowserStore((s) => s.find);
   const setFindMatches = useBrowserStore((s) => s.setFindMatches);
-  const isInternal = isInternalUrl(activeTab.url);
+  const isInternal = isInternalUrl(activeTab.url) && !isDesktopAppUrl(activeTab.url);
 
   useEffect(() => {
     if (!isInternal || !find.isOpen || !find.query.trim()) {
@@ -380,21 +627,76 @@ export function WebViewport() {
   const reloadTab = useBrowserStore((s) => s.reloadTab);
   const navigateTab = useBrowserStore((s) => s.navigateTab);
   const setFocusMode = useBrowserStore((s) => s.setFocusMode);
+  const setTabDesktopSession = useBrowserStore((s) => s.setTabDesktopSession);
+  const setTabError = useBrowserStore((s) => s.setTabError);
 
   const internalRef = useRef<HTMLDivElement>(null);
+  const startingSessionsRef = useRef<Set<string>>(new Set());
+
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const isElectron = isElectronRuntime();
 
   useInternalFindInPage(internalRef, activeTab);
 
-  const isInternal = isInternalUrl(activeTab.url);
-  const externalElectronTabs = isElectron
-    ? tabs.filter((t) => !isInternalUrl(t.url) && !t.error)
+  // Bootstrap Electron loopback sessions for any desktop-app tabs missing a frameUrl.
+  useEffect(() => {
+    if (!isElectron) {
+      return;
+    }
+    for (const tab of tabs) {
+      if (!isDesktopAppUrl(tab.url) || tab.desktopFrameUrl || tab.error) {
+        continue;
+      }
+      const key = `${tab.id}:${tab.url}`;
+      if (startingSessionsRef.current.has(key)) {
+        continue;
+      }
+      startingSessionsRef.current.add(key);
+      const parsed = parseDesktopAppUrl(tab.url);
+      void startDesktopAppSession({
+        name: parsed?.name || tab.title,
+        executablePath: parsed?.executablePath,
+        args: parsed?.args,
+        windowTitleHint: parsed?.windowTitleHint,
+        hwnd: parsed?.hwnd,
+        sourceId: parsed?.sourceId,
+        mode: parsed?.mode ?? 'interactive',
+        autoLaunch: parsed?.autoLaunch ?? true,
+      })
+        .then((res) => {
+          startingSessionsRef.current.delete(key);
+          if (res.ok && res.session) {
+            setTabDesktopSession(tab.id, res.session.sessionId, res.session.frameUrl);
+          } else {
+            setTabError(tab.id, {
+              code: 'load-failed',
+              title: 'Gagal membuka sesi aplikasi desktop',
+              description: res.error ?? 'Tidak dapat membuat sesi frame untuk aplikasi lokal ini.',
+              url: tab.url,
+            });
+          }
+        })
+        .catch(() => {
+          startingSessionsRef.current.delete(key);
+        });
+    }
+  }, [isElectron, tabs, setTabDesktopSession, setTabError]);
+
+  const isActiveDesktop = isDesktopAppUrl(activeTab.url);
+  const isInternalPage = isInternalUrl(activeTab.url) && !isActiveDesktop;
+
+  const webviewTabs = isElectron
+    ? tabs.filter((t) => {
+        if (t.error) return false;
+        if (isDesktopAppUrl(t.url)) return Boolean(t.desktopFrameUrl);
+        return !isInternalUrl(t.url);
+      })
     : [];
 
   return (
     <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <FindInPageBar />
+      <ChromeWebStoreBanner tab={activeTab} />
 
       {focusMode ? (
         <button
@@ -407,25 +709,39 @@ export function WebViewport() {
         </button>
       ) : null}
 
-      {/* Keep Electron webviews mounted across tab switches to preserve page state */}
+      {/* Keep Electron webviews (both web sites & interactive desktop app frames) mounted across tab switches */}
       {isElectron
-        ? externalElectronTabs.map((tab) => (
-            <ElectronWebviewFrame
-              key={`${tab.id}-${tab.partition}`}
-              tab={tab}
-              isActive={tab.id === activeTab.id}
-            />
-          ))
+        ? webviewTabs.map((tab) => {
+            const desktopMode = isDesktopAppUrl(tab.url);
+            const srcUrl = desktopMode ? tab.desktopFrameUrl! : tab.url;
+            return (
+              <ElectronWebviewFrame
+                key={`${tab.id}-${tab.partition}-${desktopMode ? tab.desktopSessionId : 'web'}`}
+                tab={tab}
+                srcUrl={srcUrl}
+                isDesktopFrame={desktopMode}
+                isActive={tab.id === activeTab.id}
+              />
+            );
+          })
         : null}
 
-      {/* Active internal page, error screen, or Web iframe fallback */}
+      {/* Loading placeholder while a desktop-app session boots in Electron */}
+      {isElectron && isActiveDesktop && !activeTab.desktopFrameUrl && !activeTab.error ? (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#0b0d10] text-white/80">
+          <Loader2 className="w-6 h-6 animate-spin text-[#60a5fa]" />
+          <p className="text-[13px]">Menyiapkan frame kontrol untuk {activeTab.title}...</p>
+        </div>
+      ) : null}
+
+      {/* Active internal page, error screen, or Web fallback */}
       {activeTab.error ? (
         <ErrorPage
           error={activeTab.error}
           onRetry={() => reloadTab(activeTab.id)}
           onGoHome={() => navigateTab(activeTab.id, HOME_URL)}
         />
-      ) : isInternal ? (
+      ) : isInternalPage ? (
         <div
           ref={internalRef}
           className="fm-scrollbar min-h-0 flex-1 overflow-y-auto"
@@ -439,10 +755,14 @@ export function WebViewport() {
             <HomeLauncher tabId={activeTab.id} />
           ) : activeTab.url === SETTINGS_URL ? (
             <SettingsPanel inline />
+          ) : activeTab.url === EXTENSIONS_URL ? (
+            <ExtensionsPanel inline />
           ) : (
             <BuiltInAppView url={activeTab.url} />
           )}
         </div>
+      ) : !isElectron && isActiveDesktop ? (
+        <DesktopAppFallbackView tab={activeTab} />
       ) : !isElectron ? (
         <WebIframeFallback tab={activeTab} />
       ) : null}

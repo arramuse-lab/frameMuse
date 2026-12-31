@@ -4,12 +4,15 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Monitor,
   Pencil,
   Plus,
+  Puzzle,
   Settings,
   Trash2,
 } from 'lucide-react';
 import { useBrowserStore } from '../store/useBrowserStore';
+import { isDesktopAppUrl, parseDesktopAppUrl } from '../utils/url';
 import { AppIcon } from './AppIcon';
 
 export function SidebarDock() {
@@ -19,9 +22,11 @@ export function SidebarDock() {
   const pinnedApps = useBrowserStore((s) => s.pinnedApps);
   const tabs = useBrowserStore((s) => s.tabs);
   const activeTabId = useBrowserStore((s) => s.activeTabId);
+  const extensions = useBrowserStore((s) => s.extensions);
 
   const setActiveWorkspace = useBrowserStore((s) => s.setActiveWorkspace);
   const openTab = useBrowserStore((s) => s.openTab);
+  const openDesktopAppTab = useBrowserStore((s) => s.openDesktopAppTab);
   const activateTab = useBrowserStore((s) => s.activateTab);
   const openAppModal = useBrowserStore((s) => s.openAppModal);
   const deletePinnedApp = useBrowserStore((s) => s.deletePinnedApp);
@@ -57,6 +62,19 @@ export function SidebarDock() {
       return;
     }
     const ws = workspaces.find((w) => w.id === app.workspaceId) ?? activeWorkspace;
+    if (app.appType === 'desktop-app' || isDesktopAppUrl(app.url)) {
+      const parsed = parseDesktopAppUrl(app.url);
+      openDesktopAppTab({
+        name: app.name,
+        executablePath: app.executablePath ?? parsed?.executablePath,
+        args: app.launchArgs ?? parsed?.args,
+        windowTitleHint: app.windowTitleHint ?? parsed?.windowTitleHint ?? app.name,
+        mode: app.desktopMode ?? parsed?.mode ?? 'interactive',
+        autoLaunch: app.autoLaunch ?? parsed?.autoLaunch ?? true,
+        workspaceId: ws.id,
+      });
+      return;
+    }
     const existingTab = tabs.find(
       (t) => !t.isIncognito && t.url === app.url && t.workspaceId === ws.id
     );
@@ -249,6 +267,31 @@ export function SidebarDock() {
         aria-label="Manajemen Browser"
         className="flex flex-col gap-0.5 border-t border-[var(--border-hairline)] p-2 max-md:px-1.5"
       >
+        <button
+          type="button"
+          onClick={() => togglePanel('desktop-apps')}
+          className="fm-transition flex items-center gap-2.5 rounded-[6px] px-2 py-1.5 text-[12px] text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] max-md:justify-center max-md:px-0"
+          title="Aplikasi Desktop & Jendela Lokal"
+        >
+          <Monitor className="w-3.5 h-3.5 shrink-0" />
+          <span className="max-md:hidden">Aplikasi Desktop</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => togglePanel('extensions')}
+          className="fm-transition flex items-center gap-2.5 rounded-[6px] px-2 py-1.5 text-[12px] text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] max-md:justify-center max-md:px-0"
+          title="Ekstensi & Plugin Chrome"
+        >
+          <Puzzle className="w-3.5 h-3.5 shrink-0" />
+          <span className="flex flex-1 items-center justify-between max-md:hidden">
+            <span>Ekstensi</span>
+            {extensions.filter((e) => e.enabled).length > 0 ? (
+              <span className="tabular-nums rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--accent)]">
+                {extensions.filter((e) => e.enabled).length}
+              </span>
+            ) : null}
+          </span>
+        </button>
         <button
           type="button"
           onClick={() => togglePanel('bookmarks')}

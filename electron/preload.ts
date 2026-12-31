@@ -1,11 +1,21 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AnchorRect,
   CertificateErrorEvent,
   ClearSiteDataPayload,
+  DesktopAppLaunchConfig,
+  DesktopAppSessionInfo,
+  DesktopWindowAction,
   DownloadAction,
   ElectronDownloadEvent,
+  ExtensionCreateTabEvent,
+  ExtensionSidePanelEvent,
+  ExtensionTabCommandEvent,
+  ExtensionTabGroupEvent,
   FrameMuseBridge,
+  InstalledExtensionInfo,
   OpenUrlInTabEvent,
+  WindowBounds,
   WindowControlAction,
 } from './types';
 
@@ -30,6 +40,60 @@ const bridge: FrameMuseBridge = {
     ipcRenderer.invoke('fm:download-action', { id, action, savePath }),
   windowControl: (action: WindowControlAction) => ipcRenderer.invoke('fm:window-control', action),
   isWindowMaximized: () => ipcRenderer.invoke('fm:is-window-maximized'),
+
+  // Chrome Extensions
+  listExtensions: () => ipcRenderer.invoke('fm:ext-list'),
+  installExtensionFromWebStore: (urlOrId: string) =>
+    ipcRenderer.invoke('fm:ext-install-webstore', urlOrId),
+  installExtensionFromFile: () => ipcRenderer.invoke('fm:ext-install-file'),
+  installExtensionUnpacked: () => ipcRenderer.invoke('fm:ext-install-unpacked'),
+  toggleExtension: (extensionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('fm:ext-toggle', { extensionId, enabled }),
+  removeExtension: (extensionId: string) => ipcRenderer.invoke('fm:ext-remove', extensionId),
+  reloadExtension: (extensionId: string) => ipcRenderer.invoke('fm:ext-reload', extensionId),
+  activateExtensionAction: (payload: {
+    extensionId: string;
+    partition: string;
+    webContentsId?: number;
+    anchorRect?: AnchorRect;
+  }) => ipcRenderer.invoke('fm:ext-activate-action', payload),
+  openExtensionSidePanel: (payload: {
+    extensionId: string;
+    partition: string;
+    webContentsId?: number;
+  }) => ipcRenderer.invoke('fm:ext-open-side-panel', payload),
+  closeExtensionSidePanel: (payload: { extensionId: string; partition: string }) =>
+    ipcRenderer.invoke('fm:ext-close-side-panel', payload),
+  openExtensionOptions: (payload: { extensionId: string; partition: string }) =>
+    ipcRenderer.invoke('fm:ext-open-options', payload),
+  syncActiveTabForExtensions: (payload: { partition: string; webContentsId: number }) =>
+    ipcRenderer.invoke('fm:ext-sync-active-tab', payload),
+  resolveExtensionCreatedTab: (payload: { requestId: string; webContentsId: number }) =>
+    ipcRenderer.invoke('fm:ext-resolve-created-tab', payload),
+
+  // Desktop / Local Applications
+  pickLocalExecutable: () => ipcRenderer.invoke('fm:desktop-pick-executable'),
+  listDesktopWindows: (options?: { includeThumbnails?: boolean }) =>
+    ipcRenderer.invoke('fm:desktop-list-windows', options),
+  createDesktopAppSession: (config: DesktopAppLaunchConfig) =>
+    ipcRenderer.invoke('fm:desktop-create-session', config),
+  getDesktopAppSession: (sessionId: string) =>
+    ipcRenderer.invoke('fm:desktop-get-session', sessionId),
+  launchDesktopAppInSession: (sessionId: string, override?: Partial<DesktopAppLaunchConfig>) =>
+    ipcRenderer.invoke('fm:desktop-launch-session', { sessionId, override }),
+  attachDesktopWindowToSession: (
+    sessionId: string,
+    target: { hwnd?: string; sourceId?: string; windowTitle?: string }
+  ) => ipcRenderer.invoke('fm:desktop-attach-window', { sessionId, target }),
+  controlDesktopSessionWindow: (sessionId: string, action: DesktopWindowAction) =>
+    ipcRenderer.invoke('fm:desktop-control-window', { sessionId, action }),
+  dockDesktopSession: (sessionId: string, bounds: WindowBounds | null) =>
+    ipcRenderer.invoke('fm:desktop-dock-session', { sessionId, bounds }),
+  undockAllDesktopSessions: () => ipcRenderer.invoke('fm:desktop-undock-all'),
+  disposeDesktopAppSession: (sessionId: string) =>
+    ipcRenderer.invoke('fm:desktop-dispose-session', sessionId),
+
+  // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>
     subscribe<ElectronDownloadEvent>('fm:download-updated', listener),
   onOpenUrlInTab: (listener: (event: OpenUrlInTabEvent) => void) =>
@@ -38,6 +102,18 @@ const bridge: FrameMuseBridge = {
     subscribe<CertificateErrorEvent>('fm:certificate-error', listener),
   onWindowMaximizedChange: (listener: (maximized: boolean) => void) =>
     subscribe<boolean>('fm:window-maximized', listener),
+  onExtensionsUpdated: (listener: (extensions: InstalledExtensionInfo[]) => void) =>
+    subscribe<InstalledExtensionInfo[]>('fm:extensions-updated', listener),
+  onExtensionSidePanel: (listener: (event: ExtensionSidePanelEvent) => void) =>
+    subscribe<ExtensionSidePanelEvent>('fm:extension-side-panel', listener),
+  onExtensionCreateTab: (listener: (event: ExtensionCreateTabEvent) => void) =>
+    subscribe<ExtensionCreateTabEvent>('fm:extension-create-tab', listener),
+  onExtensionTabCommand: (listener: (event: ExtensionTabCommandEvent) => void) =>
+    subscribe<ExtensionTabCommandEvent>('fm:extension-tab-command', listener),
+  onExtensionTabGroup: (listener: (event: ExtensionTabGroupEvent) => void) =>
+    subscribe<ExtensionTabGroupEvent>('fm:extension-tab-group', listener),
+  onDesktopSessionUpdated: (listener: (session: DesktopAppSessionInfo) => void) =>
+    subscribe<DesktopAppSessionInfo>('fm:desktop-session-updated', listener),
 };
 
 contextBridge.exposeInMainWorld('frameMuse', bridge);

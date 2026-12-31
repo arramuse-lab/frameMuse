@@ -17,6 +17,8 @@ const ALLOWED_INTERNAL_PATHS = new Set([
   'app/news',
   'app/notes',
   'settings',
+  'desktop-app',
+  'extensions',
 ]);
 
 // Known OAuth / SSO providers that rely on window.opener popups for callback handshakes.
@@ -30,9 +32,13 @@ const OAUTH_HOST_PATTERNS: RegExp[] = [
   /(^|\.)okta\.com$/i,
   /(^|\.)clerk\.accounts\.dev$/i,
   /(^|\.)facebook\.com$/i,
+  /(^|\.)meta\.com$/i,
+  /(^|\.)auth\.meta\.com$/i,
+  /(^|\.)muse\.ai$/i,
+  /(^|\.)instagram\.com$/i,
 ];
 
-const OAUTH_PATH_PATTERN = /\/(oauth|oauth2|authorize|auth\/|login\/oauth|sso|saml|signin)/i;
+const OAUTH_PATH_PATTERN = /\/(oauth|oauth2|authorize|auth\/|login\/oauth|sso|saml|signin|login)/i;
 
 // Compact baseline list of common advertising and analytics tracker domains.
 export const TRACKER_DOMAINS: string[] = [
@@ -63,13 +69,16 @@ export const MOBILE_USER_AGENT =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
 
 export function isAllowedWebUrl(rawUrl: string): boolean {
+  if (rawUrl === 'about:blank') {
+    return true;
+  }
   try {
     const parsed = new URL(rawUrl);
     if (BLOCKED_SCHEMES.has(parsed.protocol)) {
       return false;
     }
     if (parsed.protocol === 'framemuse:') {
-      const target = `${parsed.hostname}${parsed.pathname}`.replace(/\/+$/, '');
+      const target = `${parsed.hostname}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
       return ALLOWED_INTERNAL_PATHS.has(target);
     }
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';

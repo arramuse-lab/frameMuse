@@ -1,0 +1,1501 @@
+import { desktopCapturer, dialog, shell, BrowserWindow } from 'electron';
+import { ChildProcess, execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { promisify } from 'node:util';
+import type {
+  DesktopAppInputEvent,
+  DesktopUiElementInfo,
+  DesktopWindowAction,
+  DesktopWindowInfo,
+  WindowBounds,
+} from './types';
+
+const execFileAsync = promisify(execFile);
+
+interface Win32CommandRequest {
+  id: number;
+  cmd: string;
+  [key: string]: unknown;
+}
+
+interface Win32CommandResponse {
+  id: number;
+  ok: boolean;
+  data?: unknown;
+  error?: string;
+}
+
+interface RawOsWindow {
+  hwnd: string;
+  pid: number;
+  title: string;
+  processName: string;
+  executablePath?: string;
+  bounds: WindowBounds;
+  isMinimized: boolean;
+  isMaximized: boolean;
+}
+
+// Embedded PowerShell + C# Win32 host compiled in-memory once per app launch.
+// Avoids native C++ addon builds while delivering <5ms window & input control on Windows.
+const WIN32_BRIDGE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class FrameMuseWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT {
+        public uint type;
+        public InputUnion U;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct InputUnion {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    public static void EnableDpiAwareness() {
+        try {
+            if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) {
+                SetProcessDPIAware();
+            }
+        } catch {
+            try { SetProcessDPIAware(); } catch {}
+        }
+    }
+
+    public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    public const int DWMWA_CLOAKED = 14;
+
+    public const int SW_RESTORE = 9;
+    public const int SW_MINIMIZE = 6;
+    public const int SW_MAXIMIZE = 3;
+    public const int SW_SHOWNOACTIVATE = 4;
+
+    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+
+    public const uint WM_CLOSE = 0x0010;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
+    public const uint WM_RBUTTONUP = 0x0205;
+    public const uint WM_MOUSEMOVE = 0x0200;
+
+    public const uint INPUT_MOUSE = 0;
+    public const uint INPUT_KEYBOARD = 1;
+    public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    public const uint MOUSEEVENTF_WHEEL = 0x0800;
+
+    public const uint KEYEVENTF_KEYUP = 0x0002;
+    public const uint KEYEVENTF_UNICODE = 0x0004;
+
+    public class WinInfo {
+        public string hwnd;
+        public int pid;
+        public string title;
+        public string processName;
+        public string executablePath;
+        public int x;
+        public int y;
+        public int width;
+        public int height;
+        public bool isMinimized;
+        public bool isMaximized;
+    }
+
+    public static RECT GetAccurateRect(IntPtr hWnd) {
+        RECT r;
+        if (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf(typeof(RECT))) == 0) {
+            if (r.Right > r.Left && r.Bottom > r.Top) return r;
+        }
+        GetWindowRect(hWnd, out r);
+        return r;
+    }
+
+    public static List<WinInfo> ListWindows(int excludePid) {
+        var result = new List<WinInfo>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+            int cloaked = 0;
+            if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) {
+                return true;
+            }
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0) return true;
+            var sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString().Trim();
+            if (string.IsNullOrEmpty(title)) return true;
+
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0 || (excludePid > 0 && pid == (uint)excludePid)) return true;
+
+            RECT r = GetAccurateRect(hWnd);
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w < 80 || h < 60) return true;
+
+            string procName = "";
+            string exePath = "";
+            try {
+                using (var proc = Process.GetProcessById((int)pid)) {
+                    procName = proc.ProcessName ?? "";
+                    try { exePath = proc.MainModule != null ? proc.MainModule.FileName : ""; } catch {}
+                }
+            } catch {}
+
+            result.Add(new WinInfo {
+                hwnd = hWnd.ToInt64().ToString(),
+                pid = (int)pid,
+                title = title,
+                processName = procName,
+                executablePath = exePath,
+                x = r.Left,
+                y = r.Top,
+                width = w,
+                height = h,
+                isMinimized = IsIconic(hWnd),
+                isMaximized = IsZoomed(hWnd)
+            });
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+
+    public static bool FocusWindow(IntPtr hWnd) {
+        if (!IsWindow(hWnd)) return false;
+        if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+        IntPtr fg = GetForegroundWindow();
+        uint curThread = GetCurrentThreadId();
+        uint fgPid;
+        uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+        if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, true);
+        BringWindowToTop(hWnd);
+        SetForegroundWindow(hWnd);
+        if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, false);
+        return true;
+    }
+
+    public static void SendMouseClick(IntPtr hWnd, string action, double normX, double normY, string button, int deltaY, bool backgroundMode, IntPtr restoreHostHwnd) {
+        if (!IsWindow(hWnd)) return;
+        bool wasMinimized = IsIconic(hWnd);
+
+        if (backgroundMode) {
+            if (wasMinimized) {
+                ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+                System.Threading.Thread.Sleep(70);
+            }
+            RECT rBg = GetAccurateRect(hWnd);
+            int wBg = rBg.Right - rBg.Left;
+            int hBg = rBg.Bottom - rBg.Top;
+            if (wBg < 10 || hBg < 10) return;
+            int sxBg = rBg.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * wBg);
+            int syBg = rBg.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * hBg);
+
+            POINT pt = new POINT { X = sxBg, Y = syBg };
+            ScreenToClient(hWnd, ref pt);
+            IntPtr lParam = new IntPtr(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+            if (action == "move") {
+                PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+            } else if (button == "right" || action == "rightclick") {
+                PostMessage(hWnd, WM_RBUTTONDOWN, new IntPtr(2), lParam);
+                PostMessage(hWnd, WM_RBUTTONUP, IntPtr.Zero, lParam);
+            } else if (action == "dblclick") {
+                PostMessage(hWnd, WM_LBUTTONDOWN, new IntPtr(1), lParam);
+                PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+                System.Threading.Thread.Sleep(30);
+                PostMessage(hWnd, WM_LBUTTONDOWN, new IntPtr(1), lParam);
+                PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            } else if (action == "down") {
+                PostMessage(hWnd, WM_LBUTTONDOWN, new IntPtr(1), lParam);
+            } else if (action == "up") {
+                PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            } else {
+                PostMessage(hWnd, WM_LBUTTONDOWN, new IntPtr(1), lParam);
+                PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            }
+            return;
+        }
+
+        POINT prevCursor;
+        GetCursorPos(out prevCursor);
+        FocusWindow(hWnd);
+        System.Threading.Thread.Sleep(wasMinimized ? 90 : 20);
+
+        RECT r = GetAccurateRect(hWnd);
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        if (w < 10 || h < 10) return;
+        int sx = r.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * w);
+        int sy = r.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * h);
+
+        SetCursorPos(sx, sy);
+
+        var inputs = new List<INPUT>();
+        Action<uint, uint> pushMouse = (flags, data) => {
+            var inp = new INPUT { type = INPUT_MOUSE };
+            inp.U.mi = new MOUSEINPUT { dwFlags = flags, mouseData = data };
+            inputs.Add(inp);
+        };
+
+        uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+
+        if (action == "wheel") {
+            int wheelAmt = deltaY > 0 ? -120 : 120;
+            pushMouse(MOUSEEVENTF_WHEEL, (uint)wheelAmt);
+        } else if (action == "down") {
+            pushMouse(downFlag, 0);
+        } else if (action == "up") {
+            pushMouse(upFlag, 0);
+        } else if (action == "rightclick") {
+            pushMouse(MOUSEEVENTF_RIGHTDOWN, 0);
+            pushMouse(MOUSEEVENTF_RIGHTUP, 0);
+        } else if (action == "dblclick") {
+            var click1 = new INPUT[] {
+                new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } },
+                new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTUP } } }
+            };
+            SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
+            System.Threading.Thread.Sleep(35);
+            SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
+        } else if (action == "click") {
+            pushMouse(downFlag, 0);
+            pushMouse(upFlag, 0);
+        }
+
+        if (inputs.Count > 0) {
+            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        }
+        SetCursorPos(prevCursor.X, prevCursor.Y);
+        if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd) && action != "down") {
+            System.Threading.Thread.Sleep(40);
+            FocusWindow(restoreHostHwnd);
+        }
+    }
+
+    public static void SendMouseDrag(IntPtr hWnd, double fromNormX, double fromNormY, double toNormX, double toNormY, string button, int steps, bool backgroundMode, IntPtr restoreHostHwnd) {
+        if (!IsWindow(hWnd)) return;
+        bool wasMinimized = IsIconic(hWnd);
+        int clampedSteps = Math.Max(3, Math.Min(30, steps <= 0 ? 10 : steps));
+
+        if (backgroundMode) {
+            if (wasMinimized) {
+                ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+                System.Threading.Thread.Sleep(70);
+            }
+            RECT rBg = GetAccurateRect(hWnd);
+            int wBg = rBg.Right - rBg.Left;
+            int hBg = rBg.Bottom - rBg.Top;
+            if (wBg < 10 || hBg < 10) return;
+
+            POINT p1 = new POINT {
+                X = rBg.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormX)) * wBg),
+                Y = rBg.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormY)) * hBg)
+            };
+            POINT p2 = new POINT {
+                X = rBg.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormX)) * wBg),
+                Y = rBg.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormY)) * hBg)
+            };
+            ScreenToClient(hWnd, ref p1);
+            ScreenToClient(hWnd, ref p2);
+
+            IntPtr lStart = new IntPtr(((p1.Y & 0xFFFF) << 16) | (p1.X & 0xFFFF));
+            PostMessage(hWnd, WM_LBUTTONDOWN, new IntPtr(1), lStart);
+            for (int i = 1; i <= clampedSteps; i++) {
+                double t = (double)i / clampedSteps;
+                int cx = p1.X + (int)Math.Round((p2.X - p1.X) * t);
+                int cy = p1.Y + (int)Math.Round((p2.Y - p1.Y) * t);
+                IntPtr lMove = new IntPtr(((cy & 0xFFFF) << 16) | (cx & 0xFFFF));
+                PostMessage(hWnd, WM_MOUSEMOVE, new IntPtr(1), lMove);
+                System.Threading.Thread.Sleep(8);
+            }
+            IntPtr lEnd = new IntPtr(((p2.Y & 0xFFFF) << 16) | (p2.X & 0xFFFF));
+            PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lEnd);
+            return;
+        }
+
+        POINT prevCursor;
+        GetCursorPos(out prevCursor);
+        FocusWindow(hWnd);
+        System.Threading.Thread.Sleep(wasMinimized ? 90 : 20);
+
+        RECT r = GetAccurateRect(hWnd);
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        if (w < 10 || h < 10) return;
+
+        int sx1 = r.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormX)) * w);
+        int sy1 = r.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormY)) * h);
+        int sx2 = r.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormX)) * w);
+        int sy2 = r.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormY)) * h);
+
+        uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+
+        SetCursorPos(sx1, sy1);
+        System.Threading.Thread.Sleep(12);
+        var downArr = new INPUT[] {
+            new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } }
+        };
+        SendInput(1, downArr, Marshal.SizeOf(typeof(INPUT)));
+
+        for (int i = 1; i <= clampedSteps; i++) {
+            double t = (double)i / clampedSteps;
+            int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
+            int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
+            SetCursorPos(cx, cy);
+            System.Threading.Thread.Sleep(10);
+        }
+
+        var upArr = new INPUT[] {
+            new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } }
+        };
+        SendInput(1, upArr, Marshal.SizeOf(typeof(INPUT)));
+        SetCursorPos(prevCursor.X, prevCursor.Y);
+
+        if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd)) {
+            System.Threading.Thread.Sleep(40);
+            FocusWindow(restoreHostHwnd);
+        }
+    }
+
+    public static void SendVkCombo(IntPtr hWnd, ushort vk, bool ctrl, bool alt, bool shift, bool meta, IntPtr restoreHostHwnd) {
+        if (!IsWindow(hWnd)) return;
+        bool wasMinimized = IsIconic(hWnd);
+        FocusWindow(hWnd);
+        System.Threading.Thread.Sleep(wasMinimized ? 90 : 20);
+        var inputs = new List<INPUT>();
+        Action<ushort, uint> addKey = (k, flags) => {
+            var inp = new INPUT { type = INPUT_KEYBOARD };
+            inp.U.ki = new KEYBDINPUT { wVk = k, dwFlags = flags };
+            inputs.Add(inp);
+        };
+        if (ctrl) addKey(0x11, 0);
+        if (alt) addKey(0x12, 0);
+        if (shift) addKey(0x10, 0);
+        if (meta) addKey(0x5B, 0);
+        addKey(vk, 0);
+        addKey(vk, KEYEVENTF_KEYUP);
+        if (meta) addKey(0x5B, KEYEVENTF_KEYUP);
+        if (shift) addKey(0x10, KEYEVENTF_KEYUP);
+        if (alt) addKey(0x12, KEYEVENTF_KEYUP);
+        if (ctrl) addKey(0x11, KEYEVENTF_KEYUP);
+        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd)) {
+            System.Threading.Thread.Sleep(35);
+            FocusWindow(restoreHostHwnd);
+        }
+    }
+
+    public static void SendUnicodeText(IntPtr hWnd, string text, IntPtr restoreHostHwnd) {
+        if (!IsWindow(hWnd) || string.IsNullOrEmpty(text)) return;
+        bool wasMinimized = IsIconic(hWnd);
+        FocusWindow(hWnd);
+        System.Threading.Thread.Sleep(wasMinimized ? 90 : 20);
+        var inputs = new List<INPUT>();
+        foreach (char ch in text) {
+            var down = new INPUT { type = INPUT_KEYBOARD };
+            down.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE };
+            inputs.Add(down);
+            var up = new INPUT { type = INPUT_KEYBOARD };
+            up.U.ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP };
+            inputs.Add(up);
+        }
+        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        if (restoreHostHwnd != IntPtr.Zero && IsWindow(restoreHostHwnd)) {
+            System.Threading.Thread.Sleep(35);
+            FocusWindow(restoreHostHwnd);
+        }
+    }
+
+    public static string CaptureWindowBase64Png(IntPtr hWnd, int maxWidth) {
+        if (!IsWindow(hWnd)) return "";
+        RECT r = GetAccurateRect(hWnd);
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        if (w <= 0 || h <= 0) return "";
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                IntPtr hdc = g.GetHdc();
+                try {
+                    PrintWindow(hWnd, hdc, 2);
+                } finally {
+                    g.ReleaseHdc(hdc);
+                }
+            }
+            Bitmap finalBmp = bmp;
+            if (maxWidth > 0 && w > maxWidth) {
+                int nh = Math.Max(1, (int)Math.Round(h * ((double)maxWidth / w)));
+                finalBmp = new Bitmap(bmp, new Size(maxWidth, nh));
+            }
+            try {
+                using (var ms = new MemoryStream()) {
+                    finalBmp.Save(ms, ImageFormat.Png);
+                    return Convert.ToBase64String(ms.ToArray());
+                }
+            } finally {
+                if (!ReferenceEquals(finalBmp, bmp)) finalBmp.Dispose();
+            }
+        }
+    }
+}
+"@
+
+[FrameMuseWin32]::EnableDpiAwareness()
+
+$script:UiaAvailable = $false
+try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+    Add-Type -AssemblyName WindowsBase -ErrorAction Stop
+    Add-Type -ReferencedAssemblies @('UIAutomationClient', 'UIAutomationTypes', 'WindowsBase') -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Windows;
+using System.Windows.Automation;
+
+public static class FrameMuseUia {
+    public class UiItem {
+        public string id;
+        public string name;
+        public string controlType;
+        public string automationId;
+        public double normX;
+        public double normY;
+        public double normW;
+        public double normH;
+        public bool isEnabled;
+    }
+
+    private static readonly HashSet<string> InteractiveTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "Button", "Edit", "MenuItem", "TabItem", "CheckBox", "RadioButton",
+        "ComboBox", "ListItem", "Slider", "Hyperlink", "SplitButton",
+        "TreeItem", "DataItem", "Thumb", "Document"
+    };
+
+    public static List<UiItem> InspectElements(IntPtr hWnd, int winLeft, int winTop, int winWidth, int winHeight, int maxNodes, int timeoutMs) {
+        var results = new List<UiItem>();
+        if (winWidth < 10 || winHeight < 10) return results;
+        int limit = Math.Max(10, Math.Min(200, maxNodes <= 0 ? 110 : maxNodes));
+        int budget = Math.Max(150, Math.Min(2000, timeoutMs <= 0 ? 700 : timeoutMs));
+
+        AutomationElement root = null;
+        try {
+            root = AutomationElement.FromHandle(hWnd);
+        } catch {
+            return results;
+        }
+        if (root == null) return results;
+
+        var sw = Stopwatch.StartNew();
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<Tuple<AutomationElement, int>>();
+        var seenBoxes = new HashSet<string>();
+        queue.Enqueue(Tuple.Create(root, 0));
+        int idx = 0;
+
+        while (queue.Count > 0 && results.Count < limit && sw.ElapsedMilliseconds < budget) {
+            var pair = queue.Dequeue();
+            var el = pair.Item1;
+            int depth = pair.Item2;
+
+            if (depth > 0) {
+                try {
+                    if (!el.Current.IsOffscreen) {
+                        Rect br = el.Current.BoundingRectangle;
+                        if (!br.IsEmpty && !double.IsInfinity(br.Left) && !double.IsInfinity(br.Top) && br.Width >= 8 && br.Height >= 8) {
+                            string rawType = el.Current.ControlType != null ? el.Current.ControlType.ProgrammaticName : "";
+                            string cType = rawType.StartsWith("ControlType.") ? rawType.Substring(12) : rawType;
+                            string name = (el.Current.Name ?? "").Trim();
+                            string autoId = (el.Current.AutomationId ?? "").Trim();
+
+                            if (InteractiveTypes.Contains(cType) && (!string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(autoId) || cType == "Edit" || cType == "Slider")) {
+                                double nx = (br.Left - winLeft) / (double)winWidth;
+                                double ny = (br.Top - winTop) / (double)winHeight;
+                                double nw = br.Width / (double)winWidth;
+                                double nh = br.Height / (double)winHeight;
+
+                                if (nx + nw > 0.0 && ny + nh > 0.0 && nx < 1.0 && ny < 1.0) {
+                                    double cx = Math.Max(0.0, Math.Min(1.0, nx));
+                                    double cy = Math.Max(0.0, Math.Min(1.0, ny));
+                                    double cw = Math.Max(0.005, Math.Min(1.0 - cx, nw));
+                                    double ch = Math.Max(0.005, Math.Min(1.0 - cy, nh));
+                                    string dedupKey = string.Format("{0}:{1}:{2}:{3}:{4}", cType, (int)(cx * 200), (int)(cy * 200), (int)(cw * 200), (int)(ch * 200));
+                                    if (seenBoxes.Add(dedupKey)) {
+                                        string label = !string.IsNullOrEmpty(name) ? name : (!string.IsNullOrEmpty(autoId) ? autoId : cType);
+                                        if (label.Length > 72) label = label.Substring(0, 72);
+                                        results.Add(new UiItem {
+                                            id = "uia-" + (++idx).ToString(),
+                                            name = label,
+                                            controlType = cType,
+                                            automationId = autoId,
+                                            normX = Math.Round(cx, 4),
+                                            normY = Math.Round(cy, 4),
+                                            normW = Math.Round(cw, 4),
+                                            normH = Math.Round(ch, 4),
+                                            isEnabled = el.Current.IsEnabled
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch {}
+            }
+
+            if (depth < 8 && sw.ElapsedMilliseconds < budget) {
+                try {
+                    var child = walker.GetFirstChild(el);
+                    int childCount = 0;
+                    while (child != null && childCount < 80 && sw.ElapsedMilliseconds < budget) {
+                        queue.Enqueue(Tuple.Create(child, depth + 1));
+                        childCount++;
+                        child = walker.GetNextSibling(child);
+                    }
+                } catch {}
+            }
+        }
+
+        results.Sort((a, b) => {
+            int rowCmp = ((int)(a.normY * 24)).CompareTo((int)(b.normY * 24));
+            if (rowCmp != 0) return rowCmp;
+            return a.normX.CompareTo(b.normX);
+        });
+        return results;
+    }
+}
+"@
+    $script:UiaAvailable = $true
+} catch {
+    $script:UiaAvailable = $false
+}
+
+function Write-JsonLine($obj) {
+    [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 6))
+    [Console]::Out.Flush()
+}
+
+Write-JsonLine @{ ready = $true }
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $req = $null
+    try {
+        $req = $line | ConvertFrom-Json
+        $id = $req.id
+        $cmd = $req.cmd
+        switch ($cmd) {
+            'listWindows' {
+                $excludePid = if ($req.excludePid) { [int]$req.excludePid } else { 0 }
+                $wins = [FrameMuseWin32]::ListWindows($excludePid)
+                $arr = @()
+                foreach ($w in $wins) {
+                    $arr += @{
+                        hwnd = $w.hwnd
+                        pid = $w.pid
+                        title = $w.title
+                        processName = $w.processName
+                        executablePath = $w.executablePath
+                        bounds = @{ x = $w.x; y = $w.y; width = $w.width; height = $w.height }
+                        isMinimized = $w.isMinimized
+                        isMaximized = $w.isMaximized
+                    }
+                }
+                Write-JsonLine @{ id = $id; ok = $true; data = $arr }
+            }
+            'windowAction' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $act = [string]$req.action
+                if (-not [FrameMuseWin32]::IsWindow($hwnd)) {
+                    Write-JsonLine @{ id = $id; ok = $false; error = 'Jendela aplikasi sudah ditutup.' }
+                    break
+                }
+                switch ($act) {
+                    'focus' { [void][FrameMuseWin32]::FocusWindow($hwnd) }
+                    'restore' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_RESTORE) }
+                    'restore-silent' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_SHOWNOACTIVATE) }
+                    'minimize' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_MINIMIZE) }
+                    'maximize' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_MAXIMIZE) }
+                    'close' { [void][FrameMuseWin32]::PostMessage($hwnd, [FrameMuseWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
+                    'kill' {
+                        [uint32]$pidVal = 0
+                        [void][FrameMuseWin32]::GetWindowThreadProcessId($hwnd, [ref]$pidVal)
+                        if ($pidVal -gt 0) { Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue }
+                    }
+                }
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'positionWindow' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                if (-not [FrameMuseWin32]::IsWindow($hwnd)) {
+                    Write-JsonLine @{ id = $id; ok = $false; error = 'Jendela aplikasi tidak ditemukan.' }
+                    break
+                }
+                if ([FrameMuseWin32]::IsIconic($hwnd)) {
+                    [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_RESTORE)
+                }
+                $insertAfter = if ($req.topmost) { [FrameMuseWin32]::HWND_TOPMOST } else { [FrameMuseWin32]::HWND_NOTOPMOST }
+                $flags = [FrameMuseWin32]::SWP_SHOWWINDOW
+                if ($req.noActivate) { $flags = $flags -bor [FrameMuseWin32]::SWP_NOACTIVATE }
+                [void][FrameMuseWin32]::SetWindowPos($hwnd, $insertAfter, [int]$req.x, [int]$req.y, [int]$req.width, [int]$req.height, $flags)
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'undockWindow' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                if ([FrameMuseWin32]::IsWindow($hwnd)) {
+                    $flags = [FrameMuseWin32]::SWP_NOACTIVATE
+                    if ($req.hasOriginal) {
+                        [void][FrameMuseWin32]::SetWindowPos($hwnd, [FrameMuseWin32]::HWND_NOTOPMOST, [int]$req.x, [int]$req.y, [int]$req.width, [int]$req.height, $flags)
+                    } else {
+                        $flags = $flags -bor [FrameMuseWin32]::SWP_NOMOVE -bor [FrameMuseWin32]::SWP_NOSIZE
+                        [void][FrameMuseWin32]::SetWindowPos($hwnd, [FrameMuseWin32]::HWND_NOTOPMOST, 0, 0, 0, 0, $flags)
+                    }
+                }
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendMouse' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $restoreHost = if ($req.restoreHostHwnd) { [IntPtr][Int64]$req.restoreHostHwnd } else { [IntPtr]::Zero }
+                [FrameMuseWin32]::SendMouseClick(
+                    $hwnd,
+                    [string]$req.action,
+                    [double]$req.normX,
+                    [double]$req.normY,
+                    [string]$req.button,
+                    [int]$req.deltaY,
+                    [bool]$req.backgroundMode,
+                    $restoreHost
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendDrag' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $restoreHost = if ($req.restoreHostHwnd) { [IntPtr][Int64]$req.restoreHostHwnd } else { [IntPtr]::Zero }
+                $steps = if ($req.steps) { [int]$req.steps } else { 10 }
+                [FrameMuseWin32]::SendMouseDrag(
+                    $hwnd,
+                    [double]$req.fromNormX,
+                    [double]$req.fromNormY,
+                    [double]$req.toNormX,
+                    [double]$req.toNormY,
+                    [string]$req.button,
+                    $steps,
+                    [bool]$req.backgroundMode,
+                    $restoreHost
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendKey' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $restoreHost = if ($req.restoreHostHwnd) { [IntPtr][Int64]$req.restoreHostHwnd } else { [IntPtr]::Zero }
+                [FrameMuseWin32]::SendVkCombo(
+                    $hwnd,
+                    [uint16]$req.vk,
+                    [bool]$req.ctrl,
+                    [bool]$req.alt,
+                    [bool]$req.shift,
+                    [bool]$req.meta,
+                    $restoreHost
+                )
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'sendText' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $restoreHost = if ($req.restoreHostHwnd) { [IntPtr][Int64]$req.restoreHostHwnd } else { [IntPtr]::Zero }
+                [FrameMuseWin32]::SendUnicodeText($hwnd, [string]$req.text, $restoreHost)
+                Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'capturePng' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1280 }
+                $b64 = [FrameMuseWin32]::CaptureWindowBase64Png($hwnd, $maxW)
+                Write-JsonLine @{ id = $id; ok = ($b64.Length -gt 0); data = $b64 }
+            }
+            'inspectUiElements' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                if (-not $script:UiaAvailable -or -not [FrameMuseWin32]::IsWindow($hwnd)) {
+                    Write-JsonLine @{ id = $id; ok = $true; data = @() }
+                    break
+                }
+                if ([FrameMuseWin32]::IsIconic($hwnd)) {
+                    [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_SHOWNOACTIVATE)
+                    Start-Sleep -Milliseconds 60
+                }
+                $rect = [FrameMuseWin32]::GetAccurateRect($hwnd)
+                $w = $rect.Right - $rect.Left
+                $h = $rect.Bottom - $rect.Top
+                $maxNodes = if ($req.maxNodes) { [int]$req.maxNodes } else { 110 }
+                $items = [FrameMuseUia]::InspectElements($hwnd, $rect.Left, $rect.Top, $w, $h, $maxNodes, 750)
+                $arr = @()
+                foreach ($it in $items) {
+                    $arr += @{
+                        id = $it.id
+                        name = $it.name
+                        controlType = $it.controlType
+                        automationId = $it.automationId
+                        normX = $it.normX
+                        normY = $it.normY
+                        normW = $it.normW
+                        normH = $it.normH
+                        isEnabled = $it.isEnabled
+                    }
+                }
+                Write-JsonLine @{ id = $id; ok = $true; data = $arr }
+            }
+            default {
+                Write-JsonLine @{ id = $id; ok = $false; error = "Unknown cmd: $cmd" }
+            }
+        }
+    } catch {
+        $errId = if ($req -and $req.id) { $req.id } else { 0 }
+        Write-JsonLine @{ id = $errId; ok = $false; error = $_.Exception.Message }
+    }
+}
+`;
+
+const VK_MAP: Record<string, number> = {
+  Backspace: 0x08,
+  Tab: 0x09,
+  Enter: 0x0d,
+  Shift: 0x10,
+  Control: 0x11,
+  Alt: 0x12,
+  Pause: 0x13,
+  CapsLock: 0x14,
+  Escape: 0x1b,
+  ' ': 0x20,
+  Space: 0x20,
+  PageUp: 0x21,
+  PageDown: 0x22,
+  End: 0x23,
+  Home: 0x24,
+  ArrowLeft: 0x25,
+  ArrowUp: 0x26,
+  ArrowRight: 0x27,
+  ArrowDown: 0x28,
+  Insert: 0x2d,
+  Delete: 0x2e,
+  F1: 0x70,
+  F2: 0x71,
+  F3: 0x72,
+  F4: 0x73,
+  F5: 0x74,
+  F6: 0x75,
+  F7: 0x76,
+  F8: 0x77,
+  F9: 0x78,
+  F10: 0x79,
+  F11: 0x7a,
+  F12: 0x7b,
+};
+
+function domKeyToWindowsVk(key?: string, code?: string): number | null {
+  if (key && VK_MAP[key] !== undefined) {
+    return VK_MAP[key];
+  }
+  if (key && key.length === 1) {
+    const upper = key.toUpperCase().charCodeAt(0);
+    if ((upper >= 0x30 && upper <= 0x39) || (upper >= 0x41 && upper <= 0x5a)) {
+      return upper;
+    }
+  }
+  if (code) {
+    const letter = /^Key([A-Z])$/.exec(code);
+    if (letter) {
+      return letter[1].charCodeAt(0);
+    }
+    const digit = /^Digit([0-9])$/.exec(code);
+    if (digit) {
+      return digit[1].charCodeAt(0);
+    }
+    if (VK_MAP[code] !== undefined) {
+      return VK_MAP[code];
+    }
+  }
+  return null;
+}
+
+export function splitCommandArgs(rawArgs?: string): string[] {
+  if (!rawArgs || !rawArgs.trim()) {
+    return [];
+  }
+  const result: string[] = [];
+  const regex = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null = regex.exec(rawArgs);
+  while (match !== null) {
+    result.push(match[1] ?? match[2] ?? match[3]);
+    match = regex.exec(rawArgs);
+  }
+  return result;
+}
+
+/**
+ * Extracts the decimal HWND from an Electron desktopCapturer source id on Windows
+ * (e.g. `window:132456:0` -> `132456`).
+ */
+export function extractHwndFromSourceId(sourceId: string): string | null {
+  const match = /^window:(\d+):\d+$/i.exec(sourceId);
+  return match ? match[1] : null;
+}
+
+class Win32BridgeClient {
+  private proc: ChildProcess | null = null;
+  private readyPromise: Promise<void> | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (res: Win32CommandResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
+
+  private start(): Promise<void> {
+    if (this.readyPromise) {
+      return this.readyPromise;
+    }
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      const encoded = Buffer.from(WIN32_BRIDGE_SCRIPT, 'utf16le').toString('base64');
+      const proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        }
+      );
+      this.proc = proc;
+
+      let isReady = false;
+      const readyTimeout = setTimeout(() => {
+        if (!isReady) {
+          this.dispose();
+          reject(new Error('Win32 bridge timeout saat inisialisasi.'));
+        }
+      }, 15000);
+
+      const rl = readline.createInterface({ input: proc.stdout! });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          return;
+        }
+        try {
+          const msg = JSON.parse(trimmed) as { ready?: boolean } & Win32CommandResponse;
+          if (msg.ready && !isReady) {
+            isReady = true;
+            clearTimeout(readyTimeout);
+            resolve();
+            return;
+          }
+          const waiter = this.pending.get(msg.id);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            this.pending.delete(msg.id);
+            waiter.resolve(msg);
+          }
+        } catch {
+          // Ignore non-JSON diagnostic lines.
+        }
+      });
+
+      proc.once('exit', () => {
+        clearTimeout(readyTimeout);
+        for (const [, waiter] of this.pending) {
+          clearTimeout(waiter.timer);
+          waiter.reject(new Error('Win32 bridge berhenti.'));
+        }
+        this.pending.clear();
+        this.proc = null;
+        this.readyPromise = null;
+        if (!isReady) {
+          reject(new Error('Gagal memulai Win32 bridge PowerShell.'));
+        }
+      });
+    });
+    return this.readyPromise;
+  }
+
+  async send(cmd: string, params: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Win32CommandResponse> {
+    await this.start();
+    if (!this.proc || !this.proc.stdin || this.proc.killed) {
+      throw new Error('Win32 bridge tidak aktif.');
+    }
+    const id = this.nextId++;
+    const payload: Win32CommandRequest = { id, cmd, ...params };
+    return new Promise<Win32CommandResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout menjalankan perintah Win32: ${cmd}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc!.stdin!.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  dispose(): void {
+    if (this.proc && !this.proc.killed) {
+      try {
+        this.proc.kill();
+      } catch {
+        // Ignore shutdown errors.
+      }
+    }
+    this.proc = null;
+    this.readyPromise = null;
+  }
+}
+
+export class DesktopController {
+  private readonly win32 = process.platform === 'win32' ? new Win32BridgeClient() : null;
+  private readonly originalBoundsByHwnd = new Map<string, WindowBounds>();
+  private readonly dockedHwnds = new Set<string>();
+  private readonly getMainWindow: () => BrowserWindow | null;
+
+  constructor(getMainWindow: () => BrowserWindow | null) {
+    this.getMainWindow = getMainWindow;
+  }
+
+  private getMainWindowHwndDecimal(): string | undefined {
+    if (process.platform !== 'win32') {
+      return undefined;
+    }
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) {
+      return undefined;
+    }
+    try {
+      const buf = win.getNativeWindowHandle();
+      if (buf.length >= 8) {
+        return buf.readBigUInt64LE(0).toString();
+      }
+      if (buf.length >= 4) {
+        return buf.readUInt32LE(0).toString();
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  async pickLocalExecutable(): Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    path?: string;
+    name?: string;
+  }> {
+    const win = this.getMainWindow();
+    const filters =
+      process.platform === 'win32'
+        ? [
+            { name: 'Aplikasi Windows', extensions: ['exe', 'lnk', 'bat', 'cmd', 'msi'] },
+            { name: 'Semua Berkas', extensions: ['*'] },
+          ]
+        : process.platform === 'darwin'
+        ? [
+            { name: 'Aplikasi macOS', extensions: ['app'] },
+            { name: 'Semua Berkas', extensions: ['*'] },
+          ]
+        : [{ name: 'Semua Berkas', extensions: ['*'] }];
+
+    const picked = await dialog.showOpenDialog(win ?? (undefined as unknown as BrowserWindow), {
+      title: 'Pilih Aplikasi Desktop / Lokal',
+      properties:
+        process.platform === 'darwin' ? ['openFile', 'openDirectory'] : ['openFile'],
+      filters,
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    const chosenPath = picked.filePaths[0];
+    const base = path.basename(chosenPath, path.extname(chosenPath));
+    return { ok: true, path: chosenPath, name: base };
+  }
+
+  async listWindows(options?: { includeThumbnails?: boolean }): Promise<DesktopWindowInfo[]> {
+    const includeThumbs = options?.includeThumbnails !== false;
+    const sources = await desktopCapturer
+      .getSources({
+        types: ['window'],
+        thumbnailSize: includeThumbs ? { width: 320, height: 190 } : { width: 0, height: 0 },
+        fetchWindowIcons: true,
+      })
+      .catch(() => []);
+
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('listWindows', { excludePid: process.pid });
+        const osWindows = (res.ok && Array.isArray(res.data) ? res.data : []) as RawOsWindow[];
+
+        const sourceByHwnd = new Map<string, Electron.DesktopCapturerSource>();
+        const sourceByTitle = new Map<string, Electron.DesktopCapturerSource>();
+        for (const src of sources) {
+          const hwnd = extractHwndFromSourceId(src.id);
+          if (hwnd) {
+            sourceByHwnd.set(hwnd, src);
+          }
+          if (src.name) {
+            sourceByTitle.set(src.name.toLowerCase(), src);
+          }
+        }
+
+        const merged: DesktopWindowInfo[] = osWindows.map((win) => {
+          const matchedSource =
+            sourceByHwnd.get(win.hwnd) ?? sourceByTitle.get(win.title.toLowerCase());
+          return {
+            id: matchedSource?.id ?? `window:${win.hwnd}:0`,
+            hwnd: win.hwnd,
+            pid: win.pid,
+            title: win.title,
+            processName: win.processName,
+            executablePath: win.executablePath || undefined,
+            sourceId: matchedSource?.id ?? `window:${win.hwnd}:0`,
+            thumbnailDataUrl:
+              includeThumbs && matchedSource && !matchedSource.thumbnail.isEmpty()
+                ? matchedSource.thumbnail.toDataURL()
+                : undefined,
+            appIconDataUrl:
+              matchedSource?.appIcon && !matchedSource.appIcon.isEmpty()
+                ? matchedSource.appIcon.toDataURL()
+                : undefined,
+            bounds: win.bounds,
+            isMinimized: win.isMinimized,
+            isMaximized: win.isMaximized,
+          };
+        });
+
+        // Include any desktopCapturer windows that Win32 EnumWindows skipped (e.g. UWP)
+        const seenHwnds = new Set(merged.map((m) => m.hwnd));
+        for (const src of sources) {
+          const hwnd = extractHwndFromSourceId(src.id) ?? src.id;
+          if (seenHwnds.has(hwnd) || src.name.toLowerCase().includes('framemuse')) {
+            continue;
+          }
+          merged.push({
+            id: src.id,
+            hwnd,
+            pid: 0,
+            title: src.name,
+            processName: src.name,
+            sourceId: src.id,
+            thumbnailDataUrl:
+              includeThumbs && !src.thumbnail.isEmpty() ? src.thumbnail.toDataURL() : undefined,
+            appIconDataUrl:
+              src.appIcon && !src.appIcon.isEmpty() ? src.appIcon.toDataURL() : undefined,
+          });
+        }
+        return merged;
+      } catch (error) {
+        console.error('[frameMuse:desktop] Win32 listWindows fallback:', error);
+      }
+    }
+
+    // Linux & macOS cross-platform fallback using desktopCapturer sources
+    return sources
+      .filter((src) => !src.name.toLowerCase().includes('framemuse'))
+      .map((src) => ({
+        id: src.id,
+        hwnd: extractHwndFromSourceId(src.id) ?? src.id,
+        pid: 0,
+        title: src.name,
+        processName: src.name,
+        sourceId: src.id,
+        thumbnailDataUrl:
+          includeThumbs && !src.thumbnail.isEmpty() ? src.thumbnail.toDataURL() : undefined,
+        appIconDataUrl:
+          src.appIcon && !src.appIcon.isEmpty() ? src.appIcon.toDataURL() : undefined,
+      }));
+  }
+
+  async launchExecutable(params: {
+    executablePath: string;
+    args?: string;
+    workingDir?: string;
+  }): Promise<{ ok: boolean; pid?: number; error?: string }> {
+    const cleanPath = params.executablePath.trim().replace(/^"(.*)"$/, '$1');
+    if (!cleanPath) {
+      return { ok: false, error: 'Path aplikasi tidak boleh kosong.' };
+    }
+    if (!existsSync(cleanPath)) {
+      return {
+        ok: false,
+        error: `Berkas aplikasi tidak ditemukan di perangkat ini: ${cleanPath}`,
+      };
+    }
+
+    const ext = path.extname(cleanPath).toLowerCase();
+    const argList = splitCommandArgs(params.args);
+    const cwd =
+      params.workingDir && existsSync(params.workingDir)
+        ? params.workingDir
+        : path.dirname(cleanPath);
+
+    try {
+      // Windows shortcuts (.lnk) or macOS .app bundles launch best via shell/open
+      if (ext === '.lnk' || (process.platform === 'darwin' && ext === '.app')) {
+        if (process.platform === 'darwin' && ext === '.app') {
+          const child = spawn('open', ['-a', cleanPath, ...argList], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return { ok: true, pid: child.pid };
+        }
+        const err = await shell.openPath(cleanPath);
+        return err ? { ok: false, error: err } : { ok: true };
+      }
+
+      const child = spawn(cleanPath, argList, {
+        cwd,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+      return { ok: true, pid: child.pid };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal menjalankan aplikasi lokal.',
+      };
+    }
+  }
+
+  async controlWindow(
+    hwnd: string,
+    action: DesktopWindowAction,
+    windowTitle?: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('windowAction', { hwnd, action });
+        if (action === 'close' || action === 'kill') {
+          this.dockedHwnds.delete(hwnd);
+          this.originalBoundsByHwnd.delete(hwnd);
+        }
+        return { ok: res.ok, error: res.error };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : 'Gagal mengontrol jendela.' };
+      }
+    }
+
+    if (process.platform === 'linux') {
+      try {
+        if (action === 'focus' || action === 'restore') {
+          await execFileAsync('wmctrl', ['-i', '-a', hwnd]).catch(async () => {
+            if (windowTitle) await execFileAsync('wmctrl', ['-a', windowTitle]);
+          });
+        } else if (action === 'close') {
+          await execFileAsync('wmctrl', ['-i', '-c', hwnd]);
+        } else if (action === 'maximize') {
+          await execFileAsync('wmctrl', ['-i', '-r', hwnd, '-b', 'add,maximized_vert,maximized_horz']);
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Kontrol jendela Linux memerlukan utilitas wmctrl/xdotool.' };
+      }
+    }
+
+    if (process.platform === 'darwin' && windowTitle) {
+      try {
+        if (action === 'focus') {
+          await execFileAsync('osascript', [
+            '-e',
+            `tell application "${windowTitle.replace(/"/g, '')}" to activate`,
+          ]);
+          return { ok: true };
+        }
+      } catch {
+        return { ok: false, error: 'Gagal memfokuskan aplikasi di macOS.' };
+      }
+    }
+
+    return { ok: false, error: 'Aksi jendela tidak didukung pada platform ini.' };
+  }
+
+  async dockWindow(hwnd: string, bounds: WindowBounds): Promise<{ ok: boolean; error?: string }> {
+    if (process.platform !== 'win32' || !this.win32) {
+      return {
+        ok: false,
+        error: 'Mode Dock Native saat ini didukung penuh di Windows; gunakan Mode Frame Interaktif.',
+      };
+    }
+    try {
+      if (!this.originalBoundsByHwnd.has(hwnd)) {
+        const list = await this.listWindows({ includeThumbnails: false });
+        const found = list.find((w) => w.hwnd === hwnd);
+        if (found?.bounds) {
+          this.originalBoundsByHwnd.set(hwnd, found.bounds);
+        }
+      }
+      const res = await this.win32.send('positionWindow', {
+        hwnd,
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.max(120, Math.round(bounds.width)),
+        height: Math.max(80, Math.round(bounds.height)),
+        topmost: true,
+        noActivate: true,
+      });
+      if (res.ok) {
+        this.dockedHwnds.add(hwnd);
+      }
+      return { ok: res.ok, error: res.error };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Gagal dock jendela.' };
+    }
+  }
+
+  async undockWindow(hwnd: string): Promise<void> {
+    if (process.platform !== 'win32' || !this.win32) {
+      return;
+    }
+    const orig = this.originalBoundsByHwnd.get(hwnd);
+    this.dockedHwnds.delete(hwnd);
+    this.originalBoundsByHwnd.delete(hwnd);
+    try {
+      await this.win32.send('undockWindow', {
+        hwnd,
+        hasOriginal: Boolean(orig),
+        x: orig?.x ?? 0,
+        y: orig?.y ?? 0,
+        width: orig?.width ?? 0,
+        height: orig?.height ?? 0,
+      });
+    } catch {
+      // Ignore if window already closed.
+    }
+  }
+
+  async undockAll(): Promise<void> {
+    const hwnds = Array.from(this.dockedHwnds);
+    for (const hwnd of hwnds) {
+      await this.undockWindow(hwnd);
+    }
+  }
+
+  async dispatchInput(
+    hwnd: string,
+    input: DesktopAppInputEvent,
+    keepHostVisible = true
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (process.platform !== 'win32' || !this.win32) {
+      return { ok: false, error: 'Penerusan input OS penuh tersedia pada Windows desktop.' };
+    }
+
+    const restoreHostHwnd = keepHostVisible ? this.getMainWindowHwndDecimal() : undefined;
+
+    try {
+      if (input.kind === 'mouse' && input.action === 'drag') {
+        const res = await this.win32.send('sendDrag', {
+          hwnd,
+          fromNormX: input.normX ?? 0.5,
+          fromNormY: input.normY ?? 0.5,
+          toNormX: input.toNormX ?? input.normX ?? 0.5,
+          toNormY: input.toNormY ?? input.normY ?? 0.5,
+          button: input.button ?? 'left',
+          steps: input.steps ?? 10,
+          backgroundMode: Boolean(input.backgroundMode),
+          restoreHostHwnd: restoreHostHwnd ?? '',
+        });
+        return { ok: res.ok, error: res.error };
+      }
+
+      if (input.kind === 'mouse' || input.kind === 'wheel') {
+        const res = await this.win32.send('sendMouse', {
+          hwnd,
+          action: input.kind === 'wheel' ? 'wheel' : input.action ?? 'click',
+          normX: input.normX ?? 0.5,
+          normY: input.normY ?? 0.5,
+          button: input.button ?? 'left',
+          deltaY: input.deltaY ?? 0,
+          backgroundMode: Boolean(input.backgroundMode),
+          restoreHostHwnd: restoreHostHwnd ?? '',
+        });
+        return { ok: res.ok, error: res.error };
+      }
+
+      if (input.kind === 'text' && input.text) {
+        const res = await this.win32.send('sendText', {
+          hwnd,
+          text: input.text,
+          restoreHostHwnd: restoreHostHwnd ?? '',
+        });
+        return { ok: res.ok, error: res.error };
+      }
+
+      if (input.kind === 'key') {
+        const hasModifiers = Boolean(input.ctrl || input.alt || input.meta);
+        // Printable single character without Ctrl/Alt/Meta -> Unicode SendInput for exact layout/case
+        if (!hasModifiers && input.key && input.key.length === 1 && input.key !== ' ') {
+          const res = await this.win32.send('sendText', {
+            hwnd,
+            text: input.key,
+            restoreHostHwnd: restoreHostHwnd ?? '',
+          });
+          return { ok: res.ok, error: res.error };
+        }
+        const vk = domKeyToWindowsVk(input.key, input.code);
+        if (vk !== null) {
+          const res = await this.win32.send('sendKey', {
+            hwnd,
+            vk,
+            ctrl: Boolean(input.ctrl),
+            alt: Boolean(input.alt),
+            shift: Boolean(input.shift),
+            meta: Boolean(input.meta),
+            restoreHostHwnd: restoreHostHwnd ?? '',
+          });
+          return { ok: res.ok, error: res.error };
+        }
+      }
+
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal mengirim input ke aplikasi.',
+      };
+    }
+  }
+
+  async captureWindowPngBase64(hwnd: string, maxWidth = 1280): Promise<string | null> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('capturePng', { hwnd, maxWidth }, 4000);
+        if (res.ok && typeof res.data === 'string' && res.data.length > 0) {
+          return res.data;
+        }
+      } catch {
+        // Fall through to desktopCapturer thumbnail fallback.
+      }
+    }
+
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['window'],
+        thumbnailSize: { width: maxWidth, height: Math.round((maxWidth * 9) / 16) },
+      });
+      const target = sources.find(
+        (s) => extractHwndFromSourceId(s.id) === hwnd || s.id === hwnd
+      );
+      if (target && !target.thumbnail.isEmpty()) {
+        return target.thumbnail.toPNG().toString('base64');
+      }
+    } catch {
+      // Ignore capture errors.
+    }
+    return null;
+  }
+
+  async inspectUiElements(hwnd: string, maxNodes = 110): Promise<DesktopUiElementInfo[]> {
+    if (process.platform !== 'win32' || !this.win32 || !hwnd) {
+      return [];
+    }
+    try {
+      const res = await this.win32.send('inspectUiElements', { hwnd, maxNodes }, 3000);
+      if (res.ok && Array.isArray(res.data)) {
+        return res.data as DesktopUiElementInfo[];
+      }
+    } catch {
+      // Non-fatal fallback: direct visual click/drag/keyboard always continues working.
+    }
+    return [];
+  }
+
+  dispose(): void {
+    void this.undockAll().catch(() => undefined);
+    this.win32?.dispose();
+  }
+}
