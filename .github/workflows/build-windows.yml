@@ -1,0 +1,63 @@
+name: Build Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build renderer and Electron main process
+        run: npm run build:all
+
+      - name: Verify Electron CommonJS marker
+        shell: pwsh
+        run: |
+          if (!(Test-Path "dist-electron/package.json")) {
+            throw "dist-electron/package.json missing"
+          }
+          Get-Content "dist-electron/package.json"
+          if (!(Test-Path "dist/index.html")) {
+            throw "dist/index.html missing"
+          }
+
+      - name: Package Windows installers (.exe)
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: List built executables
+        shell: pwsh
+        run: Get-ChildItem -Path release -Filter *.exe | Select-Object Name, Length
+
+      - name: Upload Windows .exe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameMuse-windows-x64
+          path: |
+            release/*.exe
+            release/*.blockmap
+          if-no-files-found: error
+          retention-days: 30
