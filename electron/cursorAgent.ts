@@ -43,9 +43,27 @@ import {
 } from './cognitiveEngine';
 import {
   BUILTIN_KNOWLEDGE_SHARDS,
-  loadExternalKnowledgeShards,
+  loadAllDiskKnowledgeShards,
+  saveCustomKnowledgePlaybook,
   type KnowledgeShard,
 } from './megaKnowledgeBase';
+import {
+  buildMultiAgentPromptBlock,
+  createMultiAgentPlan,
+  critiqueProposedAction,
+  verifyPostActionAndAdvanceDag,
+  type MultiAgentSessionState,
+} from './multiAgentOrchestrator';
+import {
+  buildSetOfMarkIndex,
+  resolveSetOfMarkTarget,
+  type SetOfMarkElement,
+} from './setOfMark';
+import {
+  detectCaptchaForHandoff,
+  executeWebContentsDomAction,
+  inspectWebContentsDom,
+} from './browserDomBridge';
 import type {
   CursorAgentAction,
   CursorAgentActionType,
@@ -80,6 +98,9 @@ interface PersistedAgentConfig {
   requireApproval: boolean;
   keepHostVisible: boolean;
   fastMode?: boolean;
+  turboMode?: boolean;
+  autoApprovePowerShell?: boolean;
+  autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
 }
 
@@ -119,6 +140,8 @@ interface ObservationSnapshot {
   visualFingerprint: VisualFingerprint;
   uiElements: DesktopUiElementInfo[];
   openWindows: DesktopWindowInfo[];
+  domPromptBlock?: string;
+  setOfMark?: SetOfMarkElement[];
 }
 
 const DEFAULT_CONFIG: PersistedAgentConfig = {
@@ -132,8 +155,21 @@ const DEFAULT_CONFIG: PersistedAgentConfig = {
   requireApproval: false,
   keepHostVisible: false,
   fastMode: true,
+  turboMode: false,
+  autoApprovePowerShell: false,
+  autoApproveConfirmations: false,
   shareProfileWithCloud: false,
 };
+
+/**
+ * Identifies prompts that MUST always wait for a human even in Turbo / Auto-Approve mode
+ * (CAPTCHA/anti-bot checks, account sign-in/2FA/passwords, payments, or permanent deletion).
+ */
+export function isSensitiveHumanPrompt(text: string): boolean {
+  return /\b(captcha|recaptcha|hcaptcha|turnstile|bot[\s-]?check|verifikasi manusia|otp|2fa|mfa|login|log[\s-]?in|masuk akun|sign[\s-]?in|password|kata sandi|passcode|pin\b|pembayaran|bayar|payment|checkout|transfer|rekening|kartu kredit|credit card|hapus permanen|delete permanently|format[\s-]?disk|force[\s-]?push|reset\s+--hard)\b/i.test(
+    text
+  );
+}
 
 const VALID_ACTIONS = new Set<CursorAgentActionType>([
   'click',
@@ -153,6 +189,7 @@ const VALID_ACTIONS = new Set<CursorAgentActionType>([
   'run_command',
   'window_control',
   'learn_skill',
+  'dom_action',
   'wait',
   'ask_user',
   'done',
@@ -208,6 +245,7 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
         'run_command',
         'window_control',
         'learn_skill',
+        'dom_action',
         'wait',
         'ask_user',
         'done',
@@ -322,6 +360,19 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
     fallback_plan: {
       type: 'string',
       description: 'Strategi alternatif jika aksi ini gagal atau layar tidak berubah.',
+    },
+    dom_op: {
+      type: 'string',
+      enum: ['click', 'type', 'extract_text', 'scroll_to', 'press_enter'],
+      description: 'Operasi DOM langsung pada tab browser untuk aksi dom_action (presisi 100% bebas meleset).',
+    },
+    dom_id: {
+      type: 'string',
+      description: 'ID elemen DOM dari daftar ELEMEN DOM BROWSER LANGSUNG (mis. "dom-4").',
+    },
+    dom_selector: {
+      type: 'string',
+      description: 'CSS selector opsional untuk aksi dom_action.',
     },
   },
   required: ['thought', 'action'],
@@ -581,6 +632,21 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
   if (typeof parsed.fallback_plan === 'string' && parsed.fallback_plan.trim()) {
     action.fallback_plan = parsed.fallback_plan.trim().slice(0, 220);
   }
+  if (
+    parsed.dom_op === 'click' ||
+    parsed.dom_op === 'type' ||
+    parsed.dom_op === 'extract_text' ||
+    parsed.dom_op === 'scroll_to' ||
+    parsed.dom_op === 'press_enter'
+  ) {
+    action.dom_op = parsed.dom_op;
+  }
+  if (typeof parsed.dom_id === 'string' && parsed.dom_id.trim()) {
+    action.dom_id = parsed.dom_id.trim().slice(0, 40);
+  }
+  if (typeof parsed.dom_selector === 'string' && parsed.dom_selector.trim()) {
+    action.dom_selector = parsed.dom_selector.trim().slice(0, 200);
+  }
   return action;
 }
 
@@ -630,6 +696,8 @@ export function formatActionSummary(action: CursorAgentAction): string {
       return `PowerShell: ${(action.command ?? '').slice(0, 60)}`;
     case 'window_control':
       return `Kontrol jendela: ${action.window_action || 'maximize'}`;
+    case 'dom_action':
+      return `DOM ${action.dom_op ?? 'click'}(${action.dom_id || action.dom_selector || 'page'})`;
     case 'learn_skill':
       return `Pelajari skill: ${action.skill_name || 'Prosedur baru'}`;
     case 'wait':
@@ -731,10 +799,17 @@ export class CursorAgentManager {
           parsed.provider === 'openai-compatible'
             ? parsed.provider
             : DEFAULT_CONFIG.provider,
-        maxSteps: Math.max(1, Math.min(40, Number(parsed.maxSteps) || DEFAULT_CONFIG.maxSteps)),
-        stepDelayMs: Math.max(200, Math.min(4000, Number(parsed.stepDelayMs) || DEFAULT_CONFIG.stepDelayMs)),
+        maxSteps: Math.max(1, Math.min(500, Number(parsed.maxSteps) || DEFAULT_CONFIG.maxSteps)),
+        stepDelayMs:
+          typeof parsed.stepDelayMs === 'number' && Number.isFinite(parsed.stepDelayMs)
+            ? Math.max(0, Math.min(4000, Math.round(parsed.stepDelayMs)))
+            : DEFAULT_CONFIG.stepDelayMs,
         requireApproval: Boolean(parsed.requireApproval),
         keepHostVisible: Boolean(parsed.keepHostVisible),
+        fastMode: parsed.fastMode !== false,
+        turboMode: Boolean(parsed.turboMode),
+        autoApprovePowerShell: Boolean(parsed.autoApprovePowerShell),
+        autoApproveConfirmations: Boolean(parsed.autoApproveConfirmations),
       };
       this.secrets = {
         geminiApiKey: this.decryptSecret(parsed.geminiApiKeyEnc, parsed.geminiApiKeyPlain),
@@ -779,6 +854,9 @@ export class CursorAgentManager {
       requireApproval: this.config.requireApproval,
       keepHostVisible: this.config.keepHostVisible,
       fastMode: this.config.fastMode !== false,
+      turboMode: Boolean(this.config.turboMode),
+      autoApprovePowerShell: Boolean(this.config.autoApprovePowerShell),
+      autoApproveConfirmations: Boolean(this.config.autoApproveConfirmations),
       shareProfileWithCloud: Boolean(this.config.shareProfileWithCloud),
     };
   }
@@ -851,12 +929,38 @@ export class CursorAgentManager {
       }
       if (typeof patch.requireApproval === 'boolean') {
         this.config.requireApproval = patch.requireApproval;
+        if (patch.requireApproval && patch.turboMode !== true) {
+          this.config.turboMode = false;
+        }
       }
       if (typeof patch.keepHostVisible === 'boolean') {
         this.config.keepHostVisible = patch.keepHostVisible;
       }
       if (typeof patch.fastMode === 'boolean') {
         this.config.fastMode = patch.fastMode;
+      }
+      if (typeof patch.autoApprovePowerShell === 'boolean') {
+        this.config.autoApprovePowerShell = patch.autoApprovePowerShell;
+      }
+      if (typeof patch.autoApproveConfirmations === 'boolean') {
+        this.config.autoApproveConfirmations = patch.autoApproveConfirmations;
+      }
+      if (typeof patch.turboMode === 'boolean') {
+        this.config.turboMode = patch.turboMode;
+        if (patch.turboMode) {
+          if (patch.requireApproval !== true) {
+            this.config.requireApproval = false;
+          }
+          if (patch.autoApprovePowerShell !== false) {
+            this.config.autoApprovePowerShell = true;
+          }
+          if (patch.autoApproveConfirmations !== false) {
+            this.config.autoApproveConfirmations = true;
+          }
+          if (patch.fastMode !== false) {
+            this.config.fastMode = true;
+          }
+        }
       }
       if (typeof patch.shareProfileWithCloud === 'boolean') {
         this.config.shareProfileWithCloud = patch.shareProfileWithCloud;
@@ -1090,6 +1194,7 @@ export class CursorAgentManager {
     retrievedMemory: RetrievedMemoryContext;
     dailyBlueprint?: DailyTaskBlueprint;
     cognitiveContext?: CompiledCognitiveContext;
+    multiAgentSession?: MultiAgentSessionState;
     blockedOnCurrentScreen: string[];
     loopIntervention?: string;
     extraUserNote?: string;
@@ -1098,19 +1203,8 @@ export class CursorAgentManager {
     const provider = this.config.provider;
     const model = this.getActiveModel(this.config);
 
-    const uiSummary =
-      params.observation.uiElements.length > 0
-        ? params.observation.uiElements
-            .slice(0, 75)
-            .map((el) => {
-              const cx = Math.round((el.normX + el.normW / 2) * 1000);
-              const cy = Math.round((el.normY + el.normH / 2) * 1000);
-              const focusTag = el.hasKeyboardFocus ? ' [FOKUS]' : '';
-              const valTag = el.value ? ` val="${el.value.slice(0, 48)}"` : '';
-              return `- [${el.id} | ${el.controlType}] "${el.name}"${valTag} di (x:${cx}, y:${cy})${focusTag}${el.isEnabled ? '' : ' [nonaktif]'}`;
-            })
-            .join('\n')
-        : '(Tidak ada elemen UIA terdeteksi — gunakan analisis visual screenshot atau pintasan keyboard deterministik.)';
+    const som = buildSetOfMarkIndex(params.observation.uiElements, 60);
+    const uiSummary = som.promptBlock;
 
     const winSummary =
       params.observation.openWindows.length > 0
@@ -1174,12 +1268,44 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       sections.push('', params.dailyBlueprint.promptBlock);
     }
 
+    if (params.multiAgentSession) {
+      sections.push('', buildMultiAgentPromptBlock(params.multiAgentSession));
+    }
+
     if (params.cognitiveContext?.promptBlock) {
       sections.push('', params.cognitiveContext.promptBlock);
     }
 
+    if (params.observation.domPromptBlock) {
+      sections.push('', params.observation.domPromptBlock);
+    }
+
     if (params.retrievedMemory.promptBlock) {
       sections.push('', params.retrievedMemory.promptBlock);
+    }
+
+    if (
+      this.config.turboMode ||
+      this.config.autoApprovePowerShell ||
+      this.config.autoApproveConfirmations
+    ) {
+      const autoLines: string[] = ['MODE EKSEKUSI & PERSETUJUAN OTOMATIS (AKTIF):'];
+      if (this.config.turboMode) {
+        autoLines.push(
+          '- MODE TURBO AKTIF: Utamakan jalur tercepat (run_command PowerShell, dom_action, batch_actions) dan langsung eksekusi tanpa jeda konfirmasi rutin.'
+        );
+      }
+      if (this.config.turboMode || this.config.autoApprovePowerShell) {
+        autoLines.push(
+          '- Auto-Approve PowerShell AKTIF: Perintah PowerShell non-destruktif (rapikan/pindah file, npm/build, ffmpeg, arsip ZIP, dll.) disetujui otomatis oleh pengguna. Langsung eksekusi via run_command tanpa memanggil ask_user (perintah destruktif fatal tetap diblokir Zero-Trust).'
+        );
+      }
+      if (this.config.turboMode || this.config.autoApproveConfirmations) {
+        autoLines.push(
+          '- Auto-Approve Konfirmasi Rutin AKTIF: Jangan panggil ask_user untuk konfirmasi rutin (klik, pindah file, jalankan skrip/build, baca clipboard, tutup jendela). HANYA panggil ask_user untuk CAPTCHA, login/2FA/password, pembayaran/transaksi finansial, atau penghapusan permanen data penting.'
+        );
+      }
+      sections.push('', ...autoLines);
     }
 
     sections.push('', 'MEMORI KERJA (Tier 1):', ...workingMemLines);
@@ -1471,6 +1597,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           const jpegBase64 = resized.toJPEG(78).toString('base64');
           const thumb = image.resize({ width: 320, quality: 'good' }).toJPEG(62).toString('base64');
           const activeAppContext = `Tab Web: ${wc.getTitle() || wc.getURL()}`;
+          const domInspect = await inspectWebContentsDom(wc, 45);
           let visualFingerprint: VisualFingerprint;
           try {
             const small = image.resize({ width: 16, height: 16, quality: 'good' });
@@ -1491,6 +1618,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             visualFingerprint,
             uiElements: [],
             openWindows,
+            domPromptBlock: domInspect.promptBlock,
           };
         }
       }
@@ -1636,6 +1764,29 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     wm?: WorkingMemoryState,
     uiElements: DesktopUiElementInfo[] = []
   ): Promise<{ note: string; nextTarget: ActiveTarget }> {
+    if (action.action === 'dom_action') {
+      if (target.kind !== 'webcontents' || !target.webContentsId) {
+        return {
+          nextTarget: target,
+          note: 'dom_action hanya berlaku pada tab browser aktif (WebContents). Gunakan klik UIA atau shortcut untuk aplikasi desktop.',
+        };
+      }
+      const wc = webContents.fromId(target.webContentsId);
+      if (!wc || wc.isDestroyed()) {
+        return { nextTarget: target, note: 'Tab WebContents sudah tidak aktif.' };
+      }
+      const domRes = await executeWebContentsDomAction(wc, {
+        op: action.dom_op ?? 'click',
+        domId: action.dom_id,
+        selector: action.dom_selector,
+        text: action.text,
+      });
+      if (domRes.extractedText && wm) {
+        wm.lastClipboardPreview = domRes.extractedText.slice(0, 600);
+      }
+      return { nextTarget: target, note: domRes.message };
+    }
+
     if (action.action === 'learn_skill') {
       const name = action.skill_name || action.subgoal || 'Skill Windows Baru';
       const proc = action.skill_steps?.join(' -> ') || action.lesson_learned || action.thought;
@@ -1677,7 +1828,8 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       if (safety.level === 'blocked') {
         throw new Error(`Perintah diblokir Zero-Trust: ${safety.reason}`);
       }
-      const res = await this.host.controller.runPowerShellCommand(action.command, 6500);
+      const psTimeoutMs = this.config.turboMode || this.config.autoApprovePowerShell ? 12000 : 6500;
+      const res = await this.host.controller.runPowerShellCommand(action.command, psTimeoutMs);
       const out = scrubSensitiveText(res.stdout || res.stderr || '(tidak ada output)').slice(0, 1500);
       if (wm) {
         wm.lastCommandOutput = out;
@@ -1736,7 +1888,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         const subRes = await this.executeAction(resolvedMicro, curTarget, signal, wm, uiElements);
         curTarget = subRes.nextTarget;
         notes.push(subRes.note);
-        await sleep(micro.action === 'wait' ? 20 : 85, signal);
+        await sleep(micro.action === 'wait' ? 20 : this.config.turboMode ? 35 : 85, signal);
       }
       return { note: `Batch selesai: ${notes.join(' → ')}`, nextTarget: curTarget };
     }
@@ -1750,7 +1902,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       if (/^https?:\/\//i.test(action.url)) {
         await shell.openExternal(action.url);
       }
-      await sleep(1400, signal);
+      await sleep(this.config.turboMode ? 800 : 1400, signal);
       return { note: `Membuka ${action.url} di browser`, nextTarget: target };
     }
 
@@ -1769,7 +1921,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       const queryLower = action.app_target.toLowerCase();
       let matchedWin: DesktopWindowInfo | undefined;
       for (let i = 0; i < 12 && !signal.aborted; i += 1) {
-        await sleep(220, signal);
+        await sleep(this.config.turboMode ? 120 : 220, signal);
         const nowWins = await this.host.controller
           .listWindows({ includeThumbnails: false })
           .catch(() => []);
@@ -1819,7 +1971,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         throw new Error(`Jendela "${action.app_target}" tidak ditemukan di antara aplikasi yang terbuka.`);
       }
       await this.host.controller.controlWindow(found.hwnd, 'focus', found.title);
-      await sleep(250, signal);
+      await sleep(this.config.turboMode ? 120 : 250, signal);
       return {
         note: `Beralih fokus ke "${found.title}"`,
         nextTarget: {
@@ -1935,9 +2087,25 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     return { note: formatActionSummary(action), nextTarget: target };
   }
 
+  private getKnowledgeDirs(): string[] {
+    const bundledDir = path.resolve(__dirname, '..', 'knowledge');
+    const userDir = path.join(app.getPath('userData'), 'knowledge');
+    return [bundledDir, userDir];
+  }
+
+  async listKnowledgeFiles() {
+    const disk = await loadAllDiskKnowledgeShards(this.getKnowledgeDirs(), true);
+    return disk.files;
+  }
+
+  async saveKnowledgePlaybook(filename: string, content: string) {
+    const userDir = path.join(app.getPath('userData'), 'knowledge');
+    return saveCustomKnowledgePlaybook(userDir, filename, content);
+  }
+
   async getCognitiveStats() {
     const knowledgeDir = path.join(app.getPath('userData'), 'knowledge');
-    const disk = await loadExternalKnowledgeShards(knowledgeDir);
+    const disk = await loadAllDiskKnowledgeShards(this.getKnowledgeDirs());
     const snap = this.memory.getSnapshot();
     const stats = computeAgentEvolutionStats({
       builtinShardsCount: BUILTIN_KNOWLEDGE_SHARDS.length,
@@ -2070,6 +2238,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     if (!action.element_id || uiElements.length === 0) {
       return action;
     }
+    const som = buildSetOfMarkIndex(uiElements, 80);
+    const markMatch = resolveSetOfMarkTarget(som.marks, action.element_id!);
+    if (markMatch) {
+      return { ...action, x: markMatch.centerX, y: markMatch.centerY };
+    }
     const targetEl = uiElements.find(
       (el) => el.id.toLowerCase() === action.element_id!.toLowerCase()
     );
@@ -2113,14 +2286,23 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     signal: AbortSignal
   ): Promise<void> {
     let extraUserNote = '';
+    let autoConfirmStreak = 0;
     const wm = createWorkingMemory(runId);
     const memParams = this.memory.getParameters();
     let dailyBlueprint = analyzeDailyTaskIntent(request.prompt);
+    const multiAgentSession = createMultiAgentPlan(request.prompt, dailyBlueprint);
+    this.state.multiAgentDag = multiAgentSession.nodes.map((n) => ({
+      id: n.id,
+      title: n.title,
+      status: n.status,
+      preferredTool: n.preferredTool,
+    }));
+    this.state.criticVerdict = multiAgentSession.lastCriticVerdict;
+    this.state.verifierScore = multiAgentSession.verifierScore;
     let externalShards: KnowledgeShard[] = [];
     let externalDiskLines = 0;
     try {
-      const knowledgeDir = path.join(app.getPath('userData'), 'knowledge');
-      const loaded = await loadExternalKnowledgeShards(knowledgeDir);
+      const loaded = await loadAllDiskKnowledgeShards(this.getKnowledgeDirs());
       externalShards = loaded.shards;
       externalDiskLines = loaded.totalLines;
     } catch {
@@ -2202,6 +2384,20 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             prevAction.action === 'wait';
 
           prevStepEntry.stateChanged = stateChanged;
+          const verReport = verifyPostActionAndAdvanceDag({
+            session: multiAgentSession,
+            action: prevAction,
+            stateChanged,
+            visualDiffPct: visualDiff.diffPct,
+            commandSucceeded: prevStepEntry.status === 'executed',
+          });
+          this.state.verifierScore = verReport.verifierScore;
+          this.state.multiAgentDag = multiAgentSession.nodes.map((n) => ({
+            id: n.id,
+            title: n.title,
+            status: n.status,
+            preferredTool: n.preferredTool,
+          }));
           prevStepEntry.visualDiffPct = visualDiff.diffPct;
           const hadStuckBefore = wm.noChangeStreak > 0;
 
@@ -2274,6 +2470,25 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           }
         }
 
+        const captchaCheck = detectCaptchaForHandoff(
+          `${observation.targetLabel} ${observation.activeAppContext}`
+        );
+        if (captchaCheck.detected && captchaCheck.reason) {
+          this.state.status = 'waiting-user';
+          this.state.pendingQuestion = captchaCheck.reason;
+          this.emitState();
+          const decision = await this.waitForUserDecision(signal);
+          if (!decision.approved || signal.aborted || this.activeRunId !== runId) {
+            return;
+          }
+          if (decision.userReply) {
+            extraUserNote = decision.userReply;
+          }
+          this.state.status = 'running';
+          this.state.pendingQuestion = undefined;
+          this.emitState();
+          continue;
+        }
         this.state.currentTargetLabel = observation.targetLabel;
         this.state.stepCount = step;
         this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills, dailyBlueprint.domainLabel);
@@ -2329,6 +2544,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             retrievedMemory,
             dailyBlueprint,
             cognitiveContext,
+            multiAgentSession,
             blockedOnCurrentScreen,
             loopIntervention,
             extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
@@ -2340,6 +2556,30 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           }
 
           const resolved = this.resolveElementIdCoordinates(rawProposed, observation.uiElements);
+          const criticVerdict = critiqueProposedAction({
+            action: rawProposed,
+            session: multiAgentSession,
+            step,
+            noChangeStreak: wm.noChangeStreak,
+            recentSteps: this.state.steps.slice(-4),
+          });
+          multiAgentSession.lastCriticVerdict = criticVerdict.reason;
+          this.state.criticVerdict = criticVerdict.reason;
+          if (!criticVerdict.approved && attempt < 2) {
+            multiAgentSession.criticInterventions += 1;
+            wm.loopGuardWarnings += 1;
+            loopIntervention = `${criticVerdict.reason} ${criticVerdict.suggestedCorrection ?? ''}`.trim();
+            loopGuarded = true;
+            this.syncWorkingMemoryToState(
+              wm,
+              retrievedMemory.totalHints,
+              retrievedMemory.activeBuiltinSkills,
+              dailyBlueprint.domainLabel
+            );
+            this.emitState();
+            continue;
+          }
+
           const guard = evaluateLoopGuard(
             wm,
             memParams,
@@ -2482,6 +2722,30 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         }
 
         if (proposed.action === 'ask_user') {
+          const allowAutoConfirm = Boolean(
+            this.config.turboMode || this.config.autoApproveConfirmations
+          );
+          const askText = `${proposed.message || ''} ${proposed.thought || ''}`.trim();
+          if (
+            allowAutoConfirm &&
+            !loopGuarded &&
+            !isSensitiveHumanPrompt(askText) &&
+            autoConfirmStreak < 2
+          ) {
+            autoConfirmStreak += 1;
+            stepEntry.status = 'executed';
+            stepEntry.resultNote =
+              'Disetujui otomatis (Mode Turbo / Auto-Approve aktif) — melanjutkan eksekusi.';
+            extraUserNote =
+              'Auto-approved (Mode Turbo / Auto-Approve aktif): lanjutkan eksekusi langsung tanpa meminta konfirmasi rutin.';
+            this.emitState();
+            prevObservation = observation;
+            prevStepEntry = stepEntry;
+            prevAction = proposed;
+            continue;
+          }
+
+          autoConfirmStreak = 0;
           this.state.pendingAction = proposed;
           this.state.pendingSummary = summary;
           this.state.pendingQuestion = proposed.message || proposed.thought;
@@ -2528,14 +2792,28 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           continue;
         }
 
-        const commandNeedsHitl =
-          proposed.action === 'run_command' &&
-          Boolean(proposed.command) &&
-          classifyPowerShellSafety(proposed.command!).level === 'needs_approval';
+        const psSafety =
+          proposed.action === 'run_command' && proposed.command
+            ? classifyPowerShellSafety(proposed.command)
+            : null;
+        if (psSafety?.level === 'blocked') {
+          throw new Error(`Perintah diblokir Zero-Trust: ${psSafety.reason}`);
+        }
 
-        if (this.config.requireApproval || commandNeedsHitl) {
+        const allowAutoPs = Boolean(this.config.turboMode || this.config.autoApprovePowerShell);
+        const allowAutoConfirm = Boolean(
+          this.config.turboMode || this.config.autoApproveConfirmations
+        );
+        const commandNeedsHitl = psSafety?.level === 'needs_approval' && !allowAutoPs;
+        const manualStepApproval =
+          Boolean(this.config.requireApproval) && !this.config.turboMode && !allowAutoConfirm;
+
+        if (manualStepApproval || commandNeedsHitl) {
           this.state.pendingAction = proposed;
-          this.state.pendingSummary = summary;
+          this.state.pendingSummary =
+            proposed.action === 'run_command' && proposed.command
+              ? `PowerShell: ${proposed.command}`
+              : summary;
           this.setStatus('waiting-approval');
 
           const decision = await this.waitForUserDecision(signal);
@@ -2551,6 +2829,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           this.setStatus('running');
         }
 
+        autoConfirmStreak = 0;
         this.host.beforeAction?.();
         let execResult: Awaited<ReturnType<CursorAgentManager['executeAction']>>;
         try {
@@ -2567,7 +2846,10 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         }
         this.state.currentTargetLabel = target.label;
         stepEntry.status = 'executed';
-        stepEntry.resultNote = execResult.note;
+        stepEntry.resultNote =
+          psSafety?.level === 'needs_approval' && allowAutoPs
+            ? `[Auto-Approve PS] ${execResult.note}`
+            : execResult.note;
         this.emitState();
 
         prevObservation = observation;
@@ -2581,11 +2863,14 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           proposed.action === 'clipboard_write' ||
           proposed.action === 'run_command' ||
           proposed.action === 'learn_skill' ||
+          proposed.action === 'dom_action' ||
           proposed.action === 'press_key' ||
           proposed.action === 'type_text';
         const settleDelayMs =
           proposed.action === 'wait'
             ? this.config.stepDelayMs
+            : this.config.turboMode
+            ? Math.min(this.config.stepDelayMs, isFastAction ? 40 : 90)
             : this.config.fastMode !== false && isFastAction
             ? Math.min(this.config.stepDelayMs, 140)
             : Math.max(this.config.stepDelayMs, 180);

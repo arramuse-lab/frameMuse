@@ -20,8 +20,10 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AgentMemorySnapshot,
@@ -42,7 +44,15 @@ import {
   fetchAgentMemorySnapshot,
   fetchCursorAgentConfig,
   fetchCursorAgentState,
+  createKnowledgePlaybook,
+  createScheduledTask,
+  fetchCognitiveStats,
   fetchDailyTaskRecipes,
+  fetchKnowledgeFiles,
+  fetchScheduledTasks,
+  removeScheduledTask,
+  setScheduledTaskEnabled,
+  triggerScheduledTaskNow,
   fetchOpenDesktopWindows,
   isElectronRuntime,
   launchCursorAgentRun,
@@ -98,7 +108,26 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     [floating, tabs, activeTabId]
   );
 
-  const [subTab, setSubTab] = useState<'run' | 'memory' | 'config'>('run');
+  const [subTab, setSubTab] = useState<'run' | 'memory' | 'evolution' | 'config'>('run');
+  const [cogStats, setCogStats] = useState<Awaited<ReturnType<typeof fetchCognitiveStats>>>(null);
+  const [knowledgeFiles, setKnowledgeFiles] = useState<Array<{ name: string; dir: string; lines: number; isBundled: boolean }>>([]);
+  const [newPlaybookName, setNewPlaybookName] = useState('');
+  const [newPlaybookContent, setNewPlaybookContent] = useState('');
+  const [scheduledTasks, setScheduledTasks] = useState<Awaited<ReturnType<typeof fetchScheduledTasks>>>([]);
+  const [newSchedName, setNewSchedName] = useState('');
+  const [newSchedPrompt, setNewSchedPrompt] = useState('');
+  const [newSchedMinutes, setNewSchedMinutes] = useState(60);
+
+  async function hydrateEvolution() {
+    const [stats, files, scheds] = await Promise.all([
+      fetchCognitiveStats(),
+      fetchKnowledgeFiles(),
+      fetchScheduledTasks(),
+    ]);
+    setCogStats(stats);
+    setKnowledgeFiles(files);
+    setScheduledTasks(scheds);
+  }
   const [recipeCategory, setRecipeCategory] = useState<'daily' | 'coding' | 'design' | 'multimedia'>('daily');
   const [dailyRecipes, setDailyRecipes] = useState<DailyTaskRecipe[]>([]);
   const [memoryView, setMemoryView] = useState<'adaptive' | 'profile'>('adaptive');
@@ -165,6 +194,10 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [teachSteps, setTeachSteps] = useState('');
   const [teachingSkill, setTeachingSkill] = useState(false);
   const [requireApproval, setRequireApproval] = useState(false);
+  const [fastMode, setFastMode] = useState(true);
+  const [turboMode, setTurboMode] = useState(false);
+  const [autoApprovePowerShell, setAutoApprovePowerShell] = useState(false);
+  const [autoApproveConfirmations, setAutoApproveConfirmations] = useState(false);
   const [keepHostVisible, setKeepHostVisible] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -197,6 +230,15 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const favorites = localLessons.filter(l => (l.uses ?? 0) >= 2)
     .sort((a, b) => b.uses! - a.uses!).slice(0, 2).map(l => 'Buka ' + l.text + '.');
 
+  const syncFormFlagsFromConfig = (cfg: CursorAgentConfigPublic) => {
+    setRequireApproval(cfg.requireApproval);
+    setFastMode(cfg.fastMode !== false);
+    setTurboMode(Boolean(cfg.turboMode));
+    setAutoApprovePowerShell(Boolean(cfg.autoApprovePowerShell));
+    setAutoApproveConfirmations(Boolean(cfg.autoApproveConfirmations));
+    setKeepHostVisible(cfg.keepHostVisible);
+  };
+
   const hydrateConfig = async () => {
     void fetchDailyTaskRecipes().then((list) => {
       if (Array.isArray(list) && list.length > 0) setDailyRecipes(list);
@@ -210,8 +252,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     setCustomModel(cfg.customModel);
     setMaxSteps(cfg.maxSteps);
     setStepDelayMs(cfg.stepDelayMs);
-    setRequireApproval(cfg.requireApproval);
-    setKeepHostVisible(cfg.keepHostVisible);
+    syncFormFlagsFromConfig(cfg);
   };
 
   const hydrateMemory = async () => {
@@ -351,11 +392,16 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       maxSteps,
       stepDelayMs,
       requireApproval,
+      fastMode,
+      turboMode,
+      autoApprovePowerShell,
+      autoApproveConfirmations,
       keepHostVisible,
     });
     setSavingConfig(false);
     if (res.ok && res.config) {
       setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
       setGeminiApiKey('');
       setOpenaiApiKey('');
       setCustomApiKey('');
@@ -402,10 +448,56 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
 
   const handleToggleQuickApproval = async () => {
     const next = !config.requireApproval;
-    setRequireApproval(next);
-    const res = await updateCursorAgentConfig({ requireApproval: next });
+    const res = await updateCursorAgentConfig({
+      requireApproval: next,
+      ...(next ? { turboMode: false } : {}),
+    });
     if (res.ok && res.config) {
       setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
+    }
+  };
+
+  const handleToggleTurbo = async () => {
+    const next = !Boolean(config.turboMode);
+    const res = await updateCursorAgentConfig(
+      next
+        ? {
+            turboMode: true,
+            autoApprovePowerShell: true,
+            autoApproveConfirmations: true,
+            fastMode: true,
+            requireApproval: false,
+          }
+        : { turboMode: false }
+    );
+    if (res.ok && res.config) {
+      setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
+      pushToast(
+        next
+          ? 'Mode Turbo aktif: PowerShell & aksi rutin otomatis disetujui (perintah destruktif fatal & CAPTCHA tetap terlindungi).'
+          : 'Mode Turbo dimatikan.',
+        next ? 'success' : 'info'
+      );
+    }
+  };
+
+  const handleToggleAutoPs = async () => {
+    const next = !Boolean(config.autoApprovePowerShell);
+    const res = await updateCursorAgentConfig({
+      autoApprovePowerShell: next,
+      ...(!next && config.turboMode ? { turboMode: false } : {}),
+    });
+    if (res.ok && res.config) {
+      setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
+      pushToast(
+        next
+          ? 'Auto-Approve PowerShell aktif (perintah destruktif fatal tetap diblokir).'
+          : 'Auto-Approve PowerShell dimatikan.',
+        next ? 'success' : 'info'
+      );
     }
   };
 
@@ -480,6 +572,35 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       userReply: userReply.trim() || undefined,
     });
     setUserReply('');
+  };
+
+  const handleApproveAndAuto = async (mode: 'powershell' | 'turbo') => {
+    const patch =
+      mode === 'turbo'
+        ? {
+            turboMode: true,
+            autoApprovePowerShell: true,
+            autoApproveConfirmations: true,
+            fastMode: true,
+            requireApproval: false,
+          }
+        : { autoApprovePowerShell: true };
+    const res = await updateCursorAgentConfig(patch);
+    if (res.ok && res.config) {
+      setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
+    }
+    await sendCursorAgentApproval({
+      approved: true,
+      userReply: userReply.trim() || undefined,
+    });
+    setUserReply('');
+    pushToast(
+      mode === 'turbo'
+        ? 'Diizinkan & Mode Turbo aktif untuk langkah berikutnya.'
+        : 'Diizinkan & Auto-Approve PowerShell aktif.',
+      'success'
+    );
   };
 
   const handleClearLog = async () => {
@@ -604,6 +725,21 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               {memorySnapshot.skills.length + memorySnapshot.episodes.length}
             </span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('evolution');
+            void hydrateEvolution();
+          }}
+          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
+            subTab === 'evolution'
+              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
+              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          <span>Evolusi</span>
         </button>
         <button
           type="button"
@@ -788,17 +924,45 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5">
-                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={config.requireApproval}
-                    disabled={isRunning}
-                    onChange={() => void handleToggleQuickApproval()}
-                    className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
-                  />
-                  <span>Konfirmasi tiap klik/aksi</span>
-                </label>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleTurbo()}
+                    title="Mode Turbo: jeda kilat + auto-approve PowerShell & konfirmasi rutin (perintah destruktif fatal & CAPTCHA tetap aman)"
+                    className={`fm-transition inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[10.5px] font-semibold ${
+                      config.turboMode
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]'
+                    }`}
+                  >
+                    <Zap className="h-3 w-3" />
+                    <span>{config.turboMode ? 'Turbo ON' : 'Mode Turbo'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleAutoPs()}
+                    title="Setujui otomatis perintah PowerShell non-destruktif tanpa dialog izin"
+                    className={`fm-transition inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[10.5px] font-medium ${
+                      config.autoApprovePowerShell || config.turboMode
+                        ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]'
+                    }`}
+                  >
+                    <Terminal className="h-3 w-3" />
+                    <span>Auto PS</span>
+                  </button>
+                  <label className="flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--fg-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={config.requireApproval}
+                      disabled={isRunning}
+                      onChange={() => void handleToggleQuickApproval()}
+                      className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                    />
+                    <span>Konfirmasi tiap aksi</span>
+                  </label>
+                </div>
                 <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
                   Stop: Ctrl+Shift+Esc
                 </span>
@@ -815,9 +979,11 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                   <div className="text-[12px] font-semibold text-[var(--fg-primary)]">
                     {agentState.status === 'waiting-user'
                       ? 'Agen meminta klarifikasi / konfirmasi'
-                      : 'Konfirmasi Aksi Agen'}
+                      : agentState.pendingAction?.action === 'run_command'
+                        ? 'Konfirmasi Perintah PowerShell'
+                        : 'Konfirmasi Aksi Agen'}
                   </div>
-                  <p className="mt-0.5 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                  <p className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-words text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
                     {agentState.pendingQuestion || agentState.pendingSummary}
                   </p>
                   {agentState.pendingAction?.thought && agentState.status === 'waiting-approval' ? (
@@ -836,7 +1002,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                     />
                   ) : null}
 
-                  <div className="mt-2.5 flex items-center gap-2">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void handleApproval(true)}
@@ -845,6 +1011,24 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                       <Check className="h-3.5 w-3.5" />
                       <span>Izinkan &amp; Lanjut</span>
                     </button>
+                    {agentState.status === 'waiting-approval' ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleApproveAndAuto(
+                            agentState.pendingAction?.action === 'run_command' ? 'powershell' : 'turbo'
+                          )
+                        }
+                        className="fm-transition inline-flex items-center gap-1 rounded-[7px] border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                      >
+                        <Zap className="h-3.5 w-3.5" />
+                        <span>
+                          {agentState.pendingAction?.action === 'run_command'
+                            ? 'Izinkan & Auto-Approve PS'
+                            : 'Izinkan & Mode Turbo'}
+                        </span>
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => void handleApproval(false)}
@@ -996,7 +1180,41 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                         ) : null}
                       </div>
                     ) : null}
-                    {(agentState.taskPlan?.length ?? 0) > 0 ? (
+                    {(agentState.multiAgentDag?.length ?? 0) > 0 ? (
+                      <div className="mt-1 flex flex-col gap-0.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px] text-[var(--fg-secondary)]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold uppercase tracking-[0.04em] text-[9.5px] text-[var(--fg-muted)]">
+                            Multi-Agent Planner DAG
+                          </span>
+                          {typeof agentState.verifierScore === 'number' ? (
+                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                              Verifier: {agentState.verifierScore}%
+                            </span>
+                          ) : null}
+                        </div>
+                        {agentState.multiAgentDag!.map((node, idx) => (
+                          <div key={node.id} className="flex items-center gap-1.5 truncate font-mono text-[10px]">
+                            <span>
+                              {node.status === 'verified'
+                                ? '✓'
+                                : node.status === 'active'
+                                  ? '▶'
+                                  : node.status === 'failed'
+                                    ? '✗'
+                                    : '○'}
+                            </span>
+                            <span className="truncate">
+                              {idx + 1}. {node.title}
+                            </span>
+                          </div>
+                        ))}
+                        {agentState.criticVerdict ? (
+                          <div className="mt-0.5 truncate text-[10px] italic text-[var(--fg-muted)]">
+                            Critic: {agentState.criticVerdict}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (agentState.taskPlan?.length ?? 0) > 0 ? (
                       <div className="mt-1 flex flex-col gap-0.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px] text-[var(--fg-secondary)]">
                         <span className="font-semibold uppercase tracking-[0.04em] text-[9.5px] text-[var(--fg-muted)]">
                           Rencana Tugas (Goal DAG)
@@ -1162,6 +1380,194 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               )}
             </div>
           </form>
+        </div>
+      ) : subTab === 'evolution' ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3 text-[11.5px]">
+          {/* Evolution Dashboard */}
+          <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>
+                  Level {cogStats?.evolutionLevel ?? 1} · {cogStats?.evolutionTitle ?? 'Windows Specialist'}
+                </span>
+              </div>
+              <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent)]">
+                Hotkey: Alt+Shift+M
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-3 gap-1.5 text-center font-mono text-[10px]">
+              <div className="rounded-[7px] bg-[var(--bg-surface)] p-1.5">
+                <div className="font-semibold text-[var(--fg-primary)]">
+                  {cogStats?.totalKnowledgeShards ?? 24}
+                </div>
+                <div className="text-[var(--fg-muted)]">Shards</div>
+              </div>
+              <div className="rounded-[7px] bg-[var(--bg-surface)] p-1.5">
+                <div className="font-semibold text-[var(--fg-primary)]">
+                  {cogStats?.learnedSkillsCount ?? 0}
+                </div>
+                <div className="text-[var(--fg-muted)]">Skill Belajar</div>
+              </div>
+              <div className="rounded-[7px] bg-[var(--bg-surface)] p-1.5">
+                <div className="font-semibold text-[var(--fg-primary)]">
+                  {cogStats?.externalDiskLines ?? 0}
+                </div>
+                <div className="text-[var(--fg-muted)]">Baris Disk</div>
+              </div>
+            </div>
+          </div>
+
+          {/* Knowledge Base Editor */}
+          <div className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
+              Knowledge Base Playbooks ({knowledgeFiles.length} file .md terindeks)
+            </span>
+            <div className="flex max-h-28 flex-col gap-1 overflow-y-auto">
+              {knowledgeFiles.map((kf) => (
+                <div
+                  key={`${kf.dir}-${kf.name}`}
+                  className="flex items-center justify-between rounded-[6px] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10px]"
+                >
+                  <span className="truncate text-[var(--fg-primary)]">{kf.name}</span>
+                  <span className="shrink-0 text-[var(--fg-muted)]">
+                    {kf.lines} baris · {kf.isBundled ? 'Bawaan' : 'Kustom'}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <input
+              type="text"
+              value={newPlaybookName}
+              onChange={(e) => setNewPlaybookName(e.target.value)}
+              placeholder="Nama playbook baru (mis. sop-studio-editing.md)"
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <textarea
+              rows={3}
+              value={newPlaybookContent}
+              onChange={(e) => setNewPlaybookContent(e.target.value)}
+              placeholder="## Judul SOP&#10;Tulis langkah ahli, shortcut, atau aturan khusus Anda..."
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await createKnowledgePlaybook(newPlaybookName, newPlaybookContent);
+                if (res.ok) {
+                  setNewPlaybookName('');
+                  setNewPlaybookContent('');
+                  pushToast('Playbook disimpan & langsung terindeks!');
+                  void hydrateEvolution();
+                } else {
+                  pushToast(res.error || 'Gagal menyimpan playbook');
+                }
+              }}
+              className="fm-transition rounded-[7px] bg-[var(--accent)] px-3 py-1.5 text-[11px] font-medium text-[var(--accent-fg)] hover:opacity-95"
+            >
+              Simpan Playbook ke Knowledge Base
+            </button>
+          </div>
+
+          {/* Proactive Autonomous Scheduler */}
+          <div className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
+              Penjadwal Otonom Proaktif ({scheduledTasks.length} jadwal)
+            </span>
+            {scheduledTasks.map((task) => (
+              <div
+                key={task.id}
+                className="flex items-center justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] font-semibold text-[var(--fg-primary)]">
+                    {task.name}
+                  </div>
+                  <div className="truncate font-mono text-[9.5px] text-[var(--fg-muted)]">
+                    Tiap {task.intervalMinutes} mnt · Jalan {task.runCount}x
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await triggerScheduledTaskNow(task.id);
+                      setSubTab('run');
+                    }}
+                    className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                  >
+                    Jalan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await setScheduledTaskEnabled(task.id, !task.enabled);
+                      void hydrateEvolution();
+                    }}
+                    className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--fg-secondary)]"
+                  >
+                    {task.enabled ? 'Aktif' : 'Jeda'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await removeScheduledTask(task.id);
+                      void hydrateEvolution();
+                    }}
+                    className="rounded p-0.5 text-[var(--fg-muted)] hover:text-red-500"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            ))}
+            <input
+              type="text"
+              value={newSchedName}
+              onChange={(e) => setNewSchedName(e.target.value)}
+              placeholder="Nama rutinitas (mis. Cek Kesehatan PC Harian)"
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={newSchedPrompt}
+              onChange={(e) => setNewSchedPrompt(e.target.value)}
+              placeholder="Perintah otonom (mis. Cek RAM, CPU, dan ruang disk C:)"
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min={5}
+                max={10080}
+                value={newSchedMinutes}
+                onChange={(e) => setNewSchedMinutes(Number(e.target.value) || 60)}
+                className="w-24 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-mono text-[var(--fg-primary)]"
+              />
+              <span className="text-[10.5px] text-[var(--fg-muted)]">menit</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!newSchedName.trim() || !newSchedPrompt.trim()) return;
+                  const res = await createScheduledTask({
+                    name: newSchedName,
+                    prompt: newSchedPrompt,
+                    intervalMinutes: newSchedMinutes,
+                    targetMode: 'screen',
+                  });
+                  if (res.ok) {
+                    setNewSchedName('');
+                    setNewSchedPrompt('');
+                    pushToast('Jadwal otonom ditambahkan!');
+                    void hydrateEvolution();
+                  }
+                }}
+                className="fm-transition ml-auto rounded-[7px] bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-[var(--accent-fg)]"
+              >
+                + Tambah Jadwal
+              </button>
+            </div>
+          </div>
         </div>
       ) : subTab === 'memory' ? (
         /* 6-Tier Adaptive Memory Tab */
@@ -1746,11 +2152,98 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               </div>
             </div>
 
+            {/* Mode Turbo & Auto-Approve Card */}
+            <div
+              className={`flex flex-col gap-2 rounded-[8px] border p-2.5 ${
+                turboMode
+                  ? 'border-amber-500/50 bg-amber-500/10'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+              }`}
+            >
+              <label className="flex cursor-pointer items-start gap-2 text-[11.5px] font-semibold text-[var(--fg-primary)]">
+                <input
+                  type="checkbox"
+                  checked={turboMode}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setTurboMode(checked);
+                    if (checked) {
+                      setAutoApprovePowerShell(true);
+                      setAutoApproveConfirmations(true);
+                      setFastMode(true);
+                      setRequireApproval(false);
+                    }
+                  }}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-amber-500"
+                />
+                <span className="flex items-center gap-1">
+                  <Zap className="h-3.5 w-3.5 text-amber-500" />
+                  <span>Mode Turbo (Otonomi Cepat &amp; Auto-Approve)</span>
+                </span>
+              </label>
+              <p className="pl-5 text-[10.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                Jeda antar-langkah super singkat, batch aksi dipercepat, serta otomatis menyetujui
+                PowerShell non-destruktif dan konfirmasi rutin. Perintah destruktif fatal (format
+                disk, shutdown, <code className="font-mono">rm -rf</code>,{' '}
+                <code className="font-mono">git reset --hard</code>) dan CAPTCHA / login /
+                pembayaran tetap diblokir/dijeda.
+              </p>
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+              <input
+                type="checkbox"
+                checked={autoApprovePowerShell || turboMode}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoApprovePowerShell(checked);
+                  if (!checked && turboMode) setTurboMode(false);
+                }}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+              />
+              <span>
+                Auto-approve perintah PowerShell (<code className="font-mono text-[10.5px]">run_command</code>)
+                non-destruktif (rapikan file, <code className="font-mono text-[10.5px]">npm</code>,{' '}
+                <code className="font-mono text-[10.5px]">ffmpeg</code>, arsip ZIP, dll.)
+              </span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+              <input
+                type="checkbox"
+                checked={autoApproveConfirmations || turboMode}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoApproveConfirmations(checked);
+                  if (!checked && turboMode) setTurboMode(false);
+                }}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+              />
+              <span>
+                Auto-approve konfirmasi rutin lainnya (pindah file, build, clipboard, tutup jendela
+                — tetap jeda untuk CAPTCHA, login/2FA, pembayaran, atau hapus permanen)
+              </span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+              <input
+                type="checkbox"
+                checked={fastMode}
+                onChange={(e) => setFastMode(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+              />
+              <span>Mode cepat (jeda aksi ringkas &amp; tempel teks panjang via clipboard)</span>
+            </label>
+
             <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
               <input
                 type="checkbox"
                 checked={requireApproval}
-                onChange={(e) => setRequireApproval(e.target.checked)}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setRequireApproval(checked);
+                  if (checked) setTurboMode(false);
+                }}
                 className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
               />
               <span>Minta konfirmasi manual sebelum setiap aksi klik/ketik dijalankan</span>

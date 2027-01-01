@@ -4,6 +4,7 @@ import {
   app,
   BrowserWindow,
   DownloadItem,
+  globalShortcut,
   ipcMain,
   screen,
   session,
@@ -16,6 +17,7 @@ import { FloatingAgentController } from './agentFloatingWindow';
 import { CursorAgentManager } from './cursorAgent';
 import { BUILTIN_WINDOWS_SKILLS } from './windowsSkills';
 import { DAILY_TASK_RECIPES } from './dailyTaskEngine';
+import { ProactiveScheduler } from './proactiveScheduler';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
 import { FrameMuseExtensionsManager } from './extensionsManager';
@@ -45,6 +47,7 @@ import type {
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 
 let mainWindow: BrowserWindow | null = null;
+let proactiveScheduler: ProactiveScheduler | null = null;
 let adBlockEnabled = true;
 
 const configuredSessions = new Set<string>();
@@ -847,12 +850,75 @@ function registerIpcHandlers(): void {
   ipcMain.handle('fm:agent-windows-skills', () => BUILTIN_WINDOWS_SKILLS);
   ipcMain.handle('fm:agent-daily-recipes', () => DAILY_TASK_RECIPES);
   ipcMain.handle('fm:agent-cognitive-stats', async () => cursorAgentManager.getCognitiveStats());
+  ipcMain.handle('fm:agent-knowledge-list', async () => cursorAgentManager.listKnowledgeFiles());
+  ipcMain.handle(
+    'fm:agent-knowledge-save',
+    async (_event, payload: { filename: string; content: string }) =>
+      cursorAgentManager.saveKnowledgePlaybook(payload.filename, payload.content)
+  );
+  ipcMain.handle('fm:agent-schedule-list', () => proactiveScheduler?.listTasks() ?? []);
+  ipcMain.handle(
+    'fm:agent-schedule-add',
+    async (
+      _event,
+      payload: { name: string; prompt: string; intervalMinutes: number; targetMode?: 'auto' | 'window' | 'screen' | 'active-tab' }
+    ) => {
+      try {
+        if (!proactiveScheduler) return { ok: false, error: 'Scheduler belum siap.' };
+        await proactiveScheduler.addTask(payload);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Gagal menambah jadwal.' };
+      }
+    }
+  );
+  ipcMain.handle(
+    'fm:agent-schedule-toggle',
+    async (_event, payload: { id: string; enabled: boolean }) => {
+      if (!proactiveScheduler) return { ok: false };
+      const updated = await proactiveScheduler.toggleTask(payload.id, payload.enabled);
+      return { ok: Boolean(updated) };
+    }
+  );
+  ipcMain.handle('fm:agent-schedule-delete', async (_event, id: string) => {
+    if (!proactiveScheduler) return { ok: false };
+    const ok = await proactiveScheduler.deleteTask(id);
+    return { ok };
+  });
+  ipcMain.handle('fm:agent-schedule-run-now', async (_event, id: string) => {
+    if (!proactiveScheduler) return { ok: false };
+    const ok = await proactiveScheduler.runTaskNow(id);
+    return { ok };
+  });
 }
 
 app.whenReady().then(async () => {
   await desktopFrameServer.start();
   await extensionsManager.init();
   await cursorAgentManager.init();
+  proactiveScheduler = new ProactiveScheduler(app.getPath('userData'));
+  await proactiveScheduler.init(async (task) => {
+    const state = cursorAgentManager.getStateSnapshot();
+    if (state.status === 'running' || state.status === 'waiting-approval' || state.status === 'waiting-user') {
+      return false;
+    }
+    const res = await cursorAgentManager.startRun({
+      prompt: task.prompt,
+      targetMode: task.targetMode,
+    });
+    return res.ok;
+  });
+  try {
+    globalShortcut.register('Alt+Shift+M', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  } catch {
+    // Ignore global shortcut conflict if already claimed by another Windows app
+  }
   registerIpcHandlers();
   createMainWindow();
 

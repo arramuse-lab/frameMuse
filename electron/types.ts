@@ -356,6 +356,23 @@ export interface FrameMuseBridge {
     totalRunsLearned: number;
     knowledgeDir: string;
   }>;
+  listKnowledgeFiles: () => Promise<Array<{ name: string; dir: string; lines: number; isBundled: boolean }>>;
+  saveKnowledgePlaybook: (payload: { filename: string; content: string }) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+  listScheduledTasks: () => Promise<Array<{
+    id: string;
+    name: string;
+    prompt: string;
+    targetMode: CursorAgentTargetMode;
+    intervalMinutes: number;
+    enabled: boolean;
+    lastRunAt?: number;
+    nextRunAt: number;
+    runCount: number;
+  }>>;
+  addScheduledTask: (payload: { name: string; prompt: string; intervalMinutes: number; targetMode?: CursorAgentTargetMode }) => Promise<{ ok: boolean; error?: string }>;
+  toggleScheduledTask: (payload: { id: string; enabled: boolean }) => Promise<{ ok: boolean }>;
+  deleteScheduledTask: (id: string) => Promise<{ ok: boolean }>;
+  runScheduledTaskNow: (id: string) => Promise<{ ok: boolean }>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -402,6 +419,7 @@ export type CursorAgentActionType =
   | 'run_command'
   | 'window_control'
   | 'learn_skill'
+  | 'dom_action'
   | 'wait'
   | 'ask_user'
   | 'done';
@@ -483,6 +501,10 @@ export interface CursorAgentAction {
   confidence_score?: number;
   verification_check?: string;
   fallback_plan?: string;
+  /** Native WebContents DOM automation fields */
+  dom_op?: 'click' | 'type' | 'extract_text' | 'scroll_to' | 'press_enter';
+  dom_id?: string;
+  dom_selector?: string;
 }
 
 export interface CursorAgentConfigPublic {
@@ -502,6 +524,9 @@ export interface CursorAgentConfigPublic {
   requireApproval: boolean;
   keepHostVisible: boolean;
   fastMode?: boolean;
+  turboMode?: boolean;
+  autoApprovePowerShell?: boolean;
+  autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
 }
 
@@ -522,6 +547,9 @@ export interface CursorAgentConfigUpdate {
   requireApproval?: boolean;
   keepHostVisible?: boolean;
   fastMode?: boolean;
+  turboMode?: boolean;
+  autoApprovePowerShell?: boolean;
+  autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
 }
 
@@ -586,6 +614,14 @@ export interface CursorAgentStateSnapshot {
   cognitiveMode?: 'system1_fast' | 'system2_deep';
   compiledShardsCount?: number;
   knowledgeLinesIndexed?: number;
+  multiAgentDag?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    preferredTool: string;
+  }>;
+  criticVerdict?: string;
+  verifierScore?: number;
   lastClipboardPreview?: string;
   lastCommandOutput?: string;
 }

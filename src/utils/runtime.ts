@@ -5,6 +5,7 @@ import type {
   CursorAgentConfigUpdate,
   CursorAgentRunRequest,
   CursorAgentStateSnapshot,
+  CursorAgentTargetMode,
   DesktopAppLaunchConfig,
   DesktopAppSessionInfo,
   DesktopWindowAction,
@@ -306,6 +307,9 @@ export const DEFAULT_WEB_AGENT_CONFIG: CursorAgentConfigPublic = {
   requireApproval: false,
   keepHostVisible: false,
   fastMode: true,
+  turboMode: false,
+  autoApprovePowerShell: false,
+  autoApproveConfirmations: false,
   shareProfileWithCloud: false,
 };
 
@@ -542,4 +546,48 @@ export async function fetchCognitiveStats() {
     return null;
   }
   return window.frameMuse.getCognitiveStats();
+}
+
+export async function fetchKnowledgeFiles() {
+  if (!window.frameMuse?.listKnowledgeFiles) return [];
+  return window.frameMuse.listKnowledgeFiles();
+}
+
+export async function createKnowledgePlaybook(filename: string, content: string) {
+  if (!window.frameMuse?.saveKnowledgePlaybook) {
+    return { ok: false, error: 'Hanya tersedia di aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.saveKnowledgePlaybook({ filename, content });
+}
+
+export async function fetchScheduledTasks() {
+  if (!window.frameMuse?.listScheduledTasks) return [];
+  return window.frameMuse.listScheduledTasks();
+}
+
+export async function createScheduledTask(payload: {
+  name: string;
+  prompt: string;
+  intervalMinutes: number;
+  targetMode?: CursorAgentTargetMode;
+}) {
+  if (!window.frameMuse?.addScheduledTask) {
+    return { ok: false, error: 'Hanya tersedia di aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.addScheduledTask(payload);
+}
+
+export async function setScheduledTaskEnabled(id: string, enabled: boolean) {
+  if (!window.frameMuse?.toggleScheduledTask) return { ok: false };
+  return window.frameMuse.toggleScheduledTask({ id, enabled });
+}
+
+export async function removeScheduledTask(id: string) {
+  if (!window.frameMuse?.deleteScheduledTask) return { ok: false };
+  return window.frameMuse.deleteScheduledTask(id);
+}
+
+export async function triggerScheduledTaskNow(id: string) {
+  if (!window.frameMuse?.runScheduledTaskNow) return { ok: false };
+  return window.frameMuse.runScheduledTaskNow(id);
 }

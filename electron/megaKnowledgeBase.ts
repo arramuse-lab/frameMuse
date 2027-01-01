@@ -394,3 +394,74 @@ export function getBuiltinKnowledgeStats(): {
     builtinLinesEquivalent: lines,
   };
 }
+
+/**
+ * Loads BOTH the bundled repo `knowledge/` playbooks and the user's custom
+ * `<userData>/knowledge/` playbooks into a single deduplicated shard index.
+ */
+export async function loadAllDiskKnowledgeShards(
+  dirs: string[],
+  forceReload = false
+): Promise<{ shards: KnowledgeShard[]; totalLines: number; files: Array<{ name: string; dir: string; lines: number; isBundled: boolean }> }> {
+  const allShards: KnowledgeShard[] = [];
+  const files: Array<{ name: string; dir: string; lines: number; isBundled: boolean }> = [];
+  let totalLines = 0;
+
+  for (let i = 0; i < dirs.length; i += 1) {
+    const dir = dirs[i];
+    if (!dir || !existsSync(dir)) continue;
+    const isBundled = i === 0 && dirs.length > 1;
+    const loaded = await loadExternalKnowledgeShards(dir, forceReload || dirs.length > 1);
+    allShards.push(...loaded.shards);
+    totalLines += loaded.totalLines;
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const e of entries) {
+        if (!e.isFile() || !/\.(md|txt)$/i.test(e.name)) continue;
+        const raw = await fs.readFile(path.join(dir, e.name), 'utf8');
+        files.push({
+          name: e.name,
+          dir,
+          lines: raw.split(/\r?\n/).length,
+          isBundled,
+        });
+      }
+    } catch {
+      // Ignore individual directory read errors
+    }
+  }
+
+  return { shards: allShards, totalLines, files };
+}
+
+/**
+ * Saves or updates a custom Markdown knowledge playbook in `<userData>/knowledge/`
+ * and immediately invalidates the cache so the agent uses it on the very next step.
+ */
+export async function saveCustomKnowledgePlaybook(
+  userKnowledgeDir: string,
+  filename: string,
+  content: string
+): Promise<{ ok: boolean; filePath?: string; error?: string }> {
+  const safeName = filename
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .replace(/-+/g, '-');
+  if (!safeName || safeName.length < 3) {
+    return { ok: false, error: 'Nama file playbook tidak valid.' };
+  }
+  const finalName = /\.(md|txt)$/i.test(safeName) ? safeName : `${safeName}.md`;
+  const cleanContent = content.trim();
+  if (cleanContent.length < 20) {
+    return { ok: false, error: 'Isi playbook terlalu singkat (minimal 20 karakter).' };
+  }
+  try {
+    await fs.mkdir(userKnowledgeDir, { recursive: true });
+    const filePath = path.join(userKnowledgeDir, finalName);
+    await fs.writeFile(filePath, cleanContent + '\n', 'utf8');
+    cachedDiskLoadedAt = 0; // force reload next time
+    return { ok: true, filePath };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Gagal menyimpan playbook.' };
+  }
+}

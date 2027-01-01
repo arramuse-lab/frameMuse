@@ -6,6 +6,7 @@ import type {
   CursorAgentConfigUpdate,
   CursorAgentRunRequest,
   CursorAgentStateSnapshot,
+  CursorAgentTargetMode,
   DesktopAppLaunchConfig,
   DesktopAppSessionInfo,
   DesktopWindowAction,
@@ -131,6 +132,16 @@ const bridge: FrameMuseBridge = {
   listWindowsSkills: () => ipcRenderer.invoke('fm:agent-windows-skills'),
   listDailyTaskRecipes: () => ipcRenderer.invoke('fm:agent-daily-recipes'),
   getCognitiveStats: () => ipcRenderer.invoke('fm:agent-cognitive-stats'),
+  listKnowledgeFiles: () => ipcRenderer.invoke('fm:agent-knowledge-list'),
+  saveKnowledgePlaybook: (payload: { filename: string; content: string }) =>
+    ipcRenderer.invoke('fm:agent-knowledge-save', payload),
+  listScheduledTasks: () => ipcRenderer.invoke('fm:agent-schedule-list'),
+  addScheduledTask: (payload: { name: string; prompt: string; intervalMinutes: number; targetMode?: CursorAgentTargetMode }) =>
+    ipcRenderer.invoke('fm:agent-schedule-add', payload),
+  toggleScheduledTask: (payload: { id: string; enabled: boolean }) =>
+    ipcRenderer.invoke('fm:agent-schedule-toggle', payload),
+  deleteScheduledTask: (id: string) => ipcRenderer.invoke('fm:agent-schedule-delete', id),
+  runScheduledTaskNow: (id: string) => ipcRenderer.invoke('fm:agent-schedule-run-now', id),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>
