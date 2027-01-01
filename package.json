@@ -2,7 +2,15 @@
   "name": "framemuse",
   "version": "1.0.0",
   "private": true,
-  "description": "frameMuse — Browser-Frame App Container with isolated sessions, omnibox, tabs, downloads, and web fallback",
+  "description": "Agen AI untuk Windows yang membuka aplikasi, mengatur jendela, dan mengetik sesuai instruksi Anda. Mendukung model lokal dan konfirmasi tiap aksi.",
+  "keywords": [
+    "ai-agent",
+    "computer-use",
+    "desktop-automation",
+    "windows",
+    "electron",
+    "typescript"
+  ],
   "author": "arramuse-lab",
   "main": "dist-electron/main.js",
   "type": "module",
