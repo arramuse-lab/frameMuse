@@ -35,6 +35,17 @@ import {
   parseTeachSkillMessage,
 } from './windowsSkills';
 import { analyzeDailyTaskIntent } from './dailyTaskEngine';
+import {
+  compileDynamicPromptContext,
+  computeAgentEvolutionStats,
+  distillRunIntoMacroSkill,
+  type CompiledCognitiveContext,
+} from './cognitiveEngine';
+import {
+  BUILTIN_KNOWLEDGE_SHARDS,
+  loadExternalKnowledgeShards,
+  type KnowledgeShard,
+} from './megaKnowledgeBase';
 import type {
   CursorAgentAction,
   CursorAgentActionType,
@@ -300,6 +311,18 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
       type: 'string',
       description: 'Nilai variabel lintas-aplikasi (dilarang menyimpan password/OTP/API key).',
     },
+    confidence_score: {
+      type: 'number',
+      description: 'Tingkat keyakinan keberhasilan aksi ini (0..100).',
+    },
+    verification_check: {
+      type: 'string',
+      description: 'Perubahan spesifik di layar/output yang menjadi bukti aksi ini berhasil.',
+    },
+    fallback_plan: {
+      type: 'string',
+      description: 'Strategi alternatif jika aksi ini gagal atau layar tidak berubah.',
+    },
   },
   required: ['thought', 'action'],
 };
@@ -549,6 +572,15 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
     }
   }
 
+  if (typeof parsed.confidence_score === 'number' && Number.isFinite(parsed.confidence_score)) {
+    action.confidence_score = Math.max(0, Math.min(100, Math.round(parsed.confidence_score)));
+  }
+  if (typeof parsed.verification_check === 'string' && parsed.verification_check.trim()) {
+    action.verification_check = parsed.verification_check.trim().slice(0, 220);
+  }
+  if (typeof parsed.fallback_plan === 'string' && parsed.fallback_plan.trim()) {
+    action.fallback_plan = parsed.fallback_plan.trim().slice(0, 220);
+  }
   return action;
 }
 
@@ -1057,6 +1089,7 @@ export class CursorAgentManager {
     workingMemory: WorkingMemoryState;
     retrievedMemory: RetrievedMemoryContext;
     dailyBlueprint?: DailyTaskBlueprint;
+    cognitiveContext?: CompiledCognitiveContext;
     blockedOnCurrentScreen: string[];
     loopIntervention?: string;
     extraUserNote?: string;
@@ -1139,6 +1172,10 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
 
     if (params.dailyBlueprint?.promptBlock) {
       sections.push('', params.dailyBlueprint.promptBlock);
+    }
+
+    if (params.cognitiveContext?.promptBlock) {
+      sections.push('', params.cognitiveContext.promptBlock);
     }
 
     if (params.retrievedMemory.promptBlock) {
@@ -1898,6 +1935,22 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     return { note: formatActionSummary(action), nextTarget: target };
   }
 
+  async getCognitiveStats() {
+    const knowledgeDir = path.join(app.getPath('userData'), 'knowledge');
+    const disk = await loadExternalKnowledgeShards(knowledgeDir);
+    const snap = this.memory.getSnapshot();
+    const stats = computeAgentEvolutionStats({
+      builtinShardsCount: BUILTIN_KNOWLEDGE_SHARDS.length,
+      externalShardsCount: disk.shards.length,
+      externalDiskLines: disk.totalLines,
+      learnedSkillsCount: snap.skills.length,
+      learnedFactsCount: snap.facts?.length ?? 0,
+      observedAnchorsCount: snap.anchors?.length ?? 0,
+      totalRunsLearned: snap.totalRunsLearned,
+    });
+    return { ...stats, knowledgeDir };
+  }
+
   async startRun(
     request: CursorAgentRunRequest
   ): Promise<{ ok: boolean; runId?: string; error?: string }> {
@@ -2063,6 +2116,16 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     const wm = createWorkingMemory(runId);
     const memParams = this.memory.getParameters();
     let dailyBlueprint = analyzeDailyTaskIntent(request.prompt);
+    let externalShards: KnowledgeShard[] = [];
+    let externalDiskLines = 0;
+    try {
+      const knowledgeDir = path.join(app.getPath('userData'), 'knowledge');
+      const loaded = await loadExternalKnowledgeShards(knowledgeDir);
+      externalShards = loaded.shards;
+      externalDiskLines = loaded.totalLines;
+    } catch {
+      // Ignore optional external disk knowledge errors
+    }
     if (wm.taskPlan.length === 0 && dailyBlueprint.goalPlan.length > 0) {
       wm.taskPlan = [...dailyBlueprint.goalPlan];
       wm.currentSubgoal = dailyBlueprint.goalPlan[0];
@@ -2238,6 +2301,22 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         let loopIntervention: string | undefined;
         let loopGuarded = false;
 
+        const cognitiveContext = compileDynamicPromptContext({
+          prompt: request.prompt,
+          activeAppContext: observation.activeAppContext,
+          provider: this.config.provider,
+          step,
+          noChangeStreak: wm.noChangeStreak,
+          strategyFailureCount: wm.strategyFailureCount,
+          recentSteps: this.state.steps.slice(-4),
+          blueprint: dailyBlueprint,
+          externalShards,
+        });
+        this.state.cognitiveMode = cognitiveContext.cognitiveMode;
+        this.state.compiledShardsCount = cognitiveContext.selectedShards.length;
+        this.state.knowledgeLinesIndexed = externalDiskLines;
+        this.emitState();
+
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const rawProposed = await this.requestNextActionFromModel({
             prompt: request.prompt,
@@ -2249,6 +2328,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             workingMemory: wm,
             retrievedMemory,
             dailyBlueprint,
+            cognitiveContext,
             blockedOnCurrentScreen,
             loopIntervention,
             extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
@@ -2367,6 +2447,14 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         this.emitState();
 
         if (proposed.action === 'done') {
+          const distilledMacro = distillRunIntoMacroSkill({
+            prompt: request.prompt,
+            activeAppContext: observation.activeAppContext,
+            steps: this.state.steps,
+          });
+          if (distilledMacro) {
+            await this.memory.teachSkill(distilledMacro);
+          }
           this.state.finalMessage = proposed.message || proposed.thought || 'Tugas selesai.';
           // Selective Write Gate: record verified successful procedure into Tier 3 Memory
           const verifiedTrail = this.state.steps

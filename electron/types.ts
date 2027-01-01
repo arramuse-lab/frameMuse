@@ -345,6 +345,17 @@ export interface FrameMuseBridge {
   }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
   listWindowsSkills: () => Promise<WindowsSkillDefinition[]>;
   listDailyTaskRecipes: () => Promise<DailyTaskRecipe[]>;
+  getCognitiveStats: () => Promise<{
+    evolutionLevel: number;
+    evolutionTitle: string;
+    totalKnowledgeShards: number;
+    externalDiskLines: number;
+    learnedSkillsCount: number;
+    learnedFactsCount: number;
+    observedAnchorsCount: number;
+    totalRunsLearned: number;
+    knowledgeDir: string;
+  }>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -468,6 +479,10 @@ export interface CursorAgentAction {
   /** Skill title & procedure when agent explicitly invokes learn_skill. */
   skill_name?: string;
   skill_steps?: string[];
+  /** System-2 deliberative confidence (0..100), post-action verification check, and fallback strategy */
+  confidence_score?: number;
+  verification_check?: string;
+  fallback_plan?: string;
 }
 
 export interface CursorAgentConfigPublic {
@@ -568,6 +583,9 @@ export interface CursorAgentStateSnapshot {
   taskPlan?: string[];
   activeSkills?: string[];
   activeArchetype?: string;
+  cognitiveMode?: 'system1_fast' | 'system2_deep';
+  compiledShardsCount?: number;
+  knowledgeLinesIndexed?: number;
   lastClipboardPreview?: string;
   lastCommandOutput?: string;
 }

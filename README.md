@@ -212,3 +212,10 @@ npm run electron:build:win
   - **CapCut Desktop Windows**: `Ctrl+B` split, `Q`/`W` ripple trim, pemulihan Blade Trap (`B` → `A`), Lock track musik A2 sebelum ripple cut V1, Proxy 4K, Auto Captions T1 & export SRT terpisah, Reduce Noise khusus dialog + Loudness Normalization.
   - **Multimedia, Video & Audio Pro**: Premiere Pro, DaVinci Resolve (`J/K/L`, `I/O`, `Ctrl+\`), OBS/vMix, standar loudness (-14 LUFS web / -16 LUFS mobile), dan jalur kilat FFmpeg/FFprobe CLI.
 - **UI Peluncur 1-Klik (`CursorAgentPanel.tsx`)**: Tab tugas cepat berkategori (*Harian, Coding, Desain, Video*) dan badge Mode Ahli aktif.
+
+## Pembaruan v3: Arsitektur Kognitif System-1/System-2 & Dynamic Prompt Compiler (Skala 1.000.000+ Baris Pengetahuan)
+Alih-alih memasukkan 1.000.000 baris prompt statis sekaligus (yang akan menyebabkan error `context length exceeded` pada semua API LLM dan menurunkan akurasi penalaran), v3 menggunakan arsitektur **Dynamic Token-Budget Prompt Compiler + Indexed Knowledge Shards**:
+- **Mesin Kognitif Adaptif (`electron/cognitiveEngine.ts`)**: Otomatis berpindah antara **System-1 Ultra-Fast** (tugas rutin cepat) dan **System-2 Deep Reasoning** (coding, desain/video pro, atau pemulihan otomatis saat layar tidak berubah), lengkap dengan `confidence_score`, `verification_check`, dan `fallback_plan`.
+- **Failure-Mode Diagnostics**: Mendeteksi otomatis jebakan *Blade/Edit Mode* (CapCut/Photoshop/Canva/Excel), *Focus/Modal Trap*, dan *Strategy Exhaustion*, lalu menyuntikkan strategi pemulihan taktis.
+- **Knowledge Shards Modular & Ekspansi Disk Tak Terbatas (`electron/megaKnowledgeBase.ts`)**: Menyediakan shard pengetahuan padat bawaan PLUS pemuat otomatis `userData/knowledge/*.md` yang dapat menampung **1.000.000+ baris SOP/playbook** di disk dan hanya mengompilasi shard paling relevan sesuai anggaran token provider (Gemini / OpenAI / Ollama).
+- **Distilasi Makro Otonom**: Setiap eksekusi multi-langkah yang terverifikasi sukses otomatis disuling menjadi skill prosedural baru di memori jangka panjang agar agen terus berevolusi.

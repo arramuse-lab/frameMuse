@@ -977,6 +977,12 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                             Mode: {agentState.activeArchetype}
                           </span>
                         ) : null}
+                        {agentState.cognitiveMode ? (
+                          <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                            {agentState.cognitiveMode === 'system2_deep' ? 'System-2 Deep' : 'System-1 Fast'}
+                            {agentState.compiledShardsCount ? ` · ${agentState.compiledShardsCount} shards` : ''}
+                          </span>
+                        ) : null}
                         {(agentState.activeSkills?.length ?? 0) > 0 ? (
                           <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-600 dark:text-blue-400">
                             Skill: {agentState.activeSkills!.slice(0, 2).join(', ')}

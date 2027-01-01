@@ -536,3 +536,10 @@ export async function fetchDailyTaskRecipes(): Promise<DailyTaskRecipe[]> {
   }
   return window.frameMuse.listDailyTaskRecipes();
 }
+
+export async function fetchCognitiveStats() {
+  if (!window.frameMuse?.getCognitiveStats) {
+    return null;
+  }
+  return window.frameMuse.getCognitiveStats();
+}

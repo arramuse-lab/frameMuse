@@ -846,6 +846,7 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('fm:agent-windows-skills', () => BUILTIN_WINDOWS_SKILLS);
   ipcMain.handle('fm:agent-daily-recipes', () => DAILY_TASK_RECIPES);
+  ipcMain.handle('fm:agent-cognitive-stats', async () => cursorAgentManager.getCognitiveStats());
 }
 
 app.whenReady().then(async () => {
