@@ -53,6 +53,14 @@ import {
   removeScheduledTask,
   setScheduledTaskEnabled,
   triggerScheduledTaskNow,
+  runLiveAgentBenchmark,
+  exportSkillMacroBundle,
+  importSkillMacroBundle,
+  fetchAutomationRules,
+  createAutomationRule,
+  setAutomationRuleEnabled,
+  removeAutomationRule,
+  fetchProactiveInitiatives,
   fetchOpenDesktopWindows,
   isElectronRuntime,
   launchCursorAgentRun,
@@ -117,16 +125,32 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [newSchedName, setNewSchedName] = useState('');
   const [newSchedPrompt, setNewSchedPrompt] = useState('');
   const [newSchedMinutes, setNewSchedMinutes] = useState(60);
+  const [benchmarkReport, setBenchmarkReport] =
+    useState<Awaited<ReturnType<typeof runLiveAgentBenchmark>>>(null);
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [automationRules, setAutomationRules] = useState<Awaited<ReturnType<typeof fetchAutomationRules>>>([]);
+  const [initiatives, setInitiatives] = useState<Awaited<ReturnType<typeof fetchProactiveInitiatives>>>([]);
+  const [newAutoName, setNewAutoName] = useState('');
+  const [newAutoTrigger, setNewAutoTrigger] = useState<
+    'app_opened' | 'downloads_clutter' | 'high_memory_pressure' | 'repeated_workflow_detected' | 'error_pattern_detected'
+  >('app_opened');
+  const [newAutoValue, setNewAutoValue] = useState('');
+  const [newAutoPrompt, setNewAutoPrompt] = useState('');
 
   async function hydrateEvolution() {
-    const [stats, files, scheds] = await Promise.all([
+    const [stats, files, scheds, rules, inits] = await Promise.all([
       fetchCognitiveStats(),
       fetchKnowledgeFiles(),
       fetchScheduledTasks(),
+      fetchAutomationRules(),
+      fetchProactiveInitiatives(),
     ]);
     setCogStats(stats);
     setKnowledgeFiles(files);
     setScheduledTasks(scheds);
+    setAutomationRules(rules);
+    setInitiatives(inits);
   }
   const [recipeCategory, setRecipeCategory] = useState<'daily' | 'coding' | 'design' | 'multimedia'>('daily');
   const [dailyRecipes, setDailyRecipes] = useState<DailyTaskRecipe[]>([]);
@@ -199,6 +223,8 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [autoApprovePowerShell, setAutoApprovePowerShell] = useState(false);
   const [autoApproveConfirmations, setAutoApproveConfirmations] = useState(false);
   const [keepHostVisible, setKeepHostVisible] = useState(false);
+  const [reasoningEffort, setReasoningEffort] = useState<'balanced' | 'high' | 'extra_high'>('extra_high');
+  const [lockConfiguredModel, setLockConfiguredModel] = useState(true);
   const [showKey, setShowKey] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
@@ -397,6 +423,8 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       autoApprovePowerShell,
       autoApproveConfirmations,
       keepHostVisible,
+      reasoningEffort,
+      lockConfiguredModel,
     });
     setSavingConfig(false);
     if (res.ok && res.config) {
@@ -1167,6 +1195,26 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                             {agentState.compiledShardsCount ? ` · ${agentState.compiledShardsCount} shards` : ''}
                           </span>
                         ) : null}
+                        {(agentState.reflexHits ?? 0) > 0 || typeof agentState.avgStepMs === 'number' ? (
+                          <span className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                            {(agentState.reflexHits ?? 0) > 0 ? `⚡ Reflex ${agentState.reflexHits}x` : ''}
+                            {(agentState.reflexHits ?? 0) > 0 && typeof agentState.avgStepMs === 'number' ? ' · ' : ''}
+                            {typeof agentState.avgStepMs === 'number' ? `${agentState.avgStepMs}ms/step` : ''}
+                          </span>
+                        ) : null}
+                        {(agentState.selfHealsCount ?? 0) > 0 ? (
+                          <span
+                            title={agentState.lastSelfHealNote || 'Pemulihan mandiri aktif'}
+                            className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
+                          >
+                            🩹 Self-Heal {agentState.selfHealsCount}x
+                          </span>
+                        ) : null}
+                        {agentState.ttcTelemetry ? (
+                          <span className="rounded bg-purple-500/10 px-1.5 py-0.5 font-mono text-[10px] text-purple-700 dark:text-purple-300">
+                            🧠 {agentState.ttcTelemetry}
+                          </span>
+                        ) : null}
                         {(agentState.activeSkills?.length ?? 0) > 0 ? (
                           <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-600 dark:text-blue-400">
                             Skill: {agentState.activeSkills!.slice(0, 2).join(', ')}
@@ -1418,6 +1466,125 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
             </div>
           </div>
 
+          {/* Live Simulation Benchmark & Cross-PC Skill Transfer (v8) */}
+          <div className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
+                Benchmark Simulasi &amp; Transfer Skill
+              </span>
+              {benchmarkReport ? (
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  {benchmarkReport.passedScenarios}/{benchmarkReport.totalScenarios} · {benchmarkReport.overallScore}/100
+                </span>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+              <button
+                type="button"
+                disabled={!isElectron || runningBenchmark}
+                onClick={async () => {
+                  setRunningBenchmark(true);
+                  try {
+                    const rep = await runLiveAgentBenchmark();
+                    if (rep) {
+                      setBenchmarkReport(rep);
+                      pushToast(
+                        `Benchmark selesai: ${rep.passedScenarios}/${rep.totalScenarios} PASS (Skor ${rep.overallScore}/100, ${rep.avgLatencyMs}ms)`
+                      );
+                    } else {
+                      pushToast('Benchmark langsung hanya tersedia di aplikasi desktop Electron.');
+                    }
+                  } finally {
+                    setRunningBenchmark(false);
+                  }
+                }}
+                className="fm-transition rounded-[7px] bg-[var(--accent)] px-2.5 py-1.5 text-[10.5px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+              >
+                {runningBenchmark ? 'Menjalankan...' : '⚡ Jalankan Benchmark'}
+              </button>
+              <button
+                type="button"
+                disabled={!isElectron || transferBusy}
+                onClick={async () => {
+                  setTransferBusy(true);
+                  try {
+                    const res = await exportSkillMacroBundle();
+                    if (res.ok) {
+                      pushToast(
+                        `Diekspor: ${res.skillsCount ?? 0} skill, ${res.factsCount ?? 0} fakta, ${res.playbooksCount ?? 0} playbook.`
+                      );
+                    } else if (!res.canceled) {
+                      pushToast(res.error || 'Gagal mengekspor bundle skill.');
+                    }
+                  } finally {
+                    setTransferBusy(false);
+                  }
+                }}
+                className="fm-transition rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                ⬆ Ekspor Skill (.json)
+              </button>
+              <button
+                type="button"
+                disabled={!isElectron || transferBusy}
+                onClick={async () => {
+                  setTransferBusy(true);
+                  try {
+                    const res = await importSkillMacroBundle();
+                    if (res.ok) {
+                      pushToast(
+                        `Diimpor: +${res.importedSkills ?? 0} skill baru, ${res.upgradedSkills ?? 0} upgrade, +${res.importedPlaybooks ?? 0} playbook.`
+                      );
+                      void hydrateEvolution();
+                    } else if (!res.canceled) {
+                      pushToast(res.error || 'Gagal mengimpor bundle skill.');
+                    }
+                  } finally {
+                    setTransferBusy(false);
+                  }
+                }}
+                className="fm-transition rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                ⬇ Impor Skill PC Lain
+              </button>
+            </div>
+            {benchmarkReport ? (
+              <div className="mt-1 flex flex-col gap-1.5">
+                <div className="grid grid-cols-4 gap-1 text-center font-mono text-[9.5px]">
+                  <div className="rounded bg-[var(--bg-surface)] p-1">
+                    <div className="font-semibold text-[var(--fg-primary)]">{benchmarkReport.intelligenceScore}</div>
+                    <div className="text-[var(--fg-muted)]">Cerdas</div>
+                  </div>
+                  <div className="rounded bg-[var(--bg-surface)] p-1">
+                    <div className="font-semibold text-[var(--fg-primary)]">{benchmarkReport.responsivenessScore}</div>
+                    <div className="text-[var(--fg-muted)]">Cepat</div>
+                  </div>
+                  <div className="rounded bg-[var(--bg-surface)] p-1">
+                    <div className="font-semibold text-[var(--fg-primary)]">{benchmarkReport.selfHealingScore}</div>
+                    <div className="text-[var(--fg-muted)]">Self-Heal</div>
+                  </div>
+                  <div className="rounded bg-[var(--bg-surface)] p-1">
+                    <div className="font-semibold text-[var(--fg-primary)]">{benchmarkReport.safetyScore}</div>
+                    <div className="text-[var(--fg-muted)]">Aman</div>
+                  </div>
+                </div>
+                <div className="flex max-h-32 flex-col gap-1 overflow-y-auto">
+                  {benchmarkReport.scenarios.map((sc) => (
+                    <div
+                      key={sc.id}
+                      className="flex items-center justify-between gap-2 rounded bg-[var(--bg-surface)] px-2 py-1 text-[10px]"
+                    >
+                      <span className="truncate text-[var(--fg-primary)]">{sc.title}</span>
+                      <span className="shrink-0 font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                        {sc.passed ? 'PASS' : 'FAIL'} · {sc.latencyMs}ms
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
           {/* Knowledge Base Editor */}
           <div className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
             <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
@@ -1466,6 +1633,175 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               className="fm-transition rounded-[7px] bg-[var(--accent)] px-3 py-1.5 text-[11px] font-medium text-[var(--accent-fg)] hover:opacity-95"
             >
               Simpan Playbook ke Knowledge Base
+            </button>
+          </div>
+
+          {/* Proactive Initiative Suggestions + Event-Driven Automations (v10) */}
+          <div className="flex flex-col gap-2 rounded-[10px] border border-amber-500/25 bg-amber-500/5 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-amber-700 dark:text-amber-300">
+                Inisiatif Proaktif AI ({initiatives.length})
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fresh = await fetchProactiveInitiatives();
+                  setInitiatives(fresh);
+                  pushToast(`Pemindaian konteks selesai: ${fresh.length} inisiatif ditemukan.`);
+                }}
+                className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200 hover:opacity-90"
+              >
+                Pindai Konteks
+              </button>
+            </div>
+            {initiatives.length === 0 ? (
+              <div className="text-[10.5px] text-[var(--fg-muted)]">
+                Sistem bersih — klik &quot;Pindai Konteks&quot; untuk memeriksa RAM, Downloads, aplikasi aktif, dan langkah lanjutan.
+              </div>
+            ) : (
+              initiatives.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[11px] font-semibold text-[var(--fg-primary)]">
+                        {item.title}
+                      </span>
+                      <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] text-amber-700 dark:text-amber-300">
+                        {item.badge}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[var(--fg-muted)]">{item.reason}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setPrompt(item.prompt);
+                      setTargetMode(item.targetMode);
+                      setSubTab('run');
+                      pushToast(`Inisiatif dimuat ke prompt: "${item.title}"`);
+                    }}
+                    className="shrink-0 rounded bg-[var(--accent)] px-2 py-1 text-[10px] font-medium text-[var(--accent-fg)]"
+                  >
+                    Jalankan
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Event-Driven Automation Rules (IF -> THEN) */}
+          <div className="flex flex-col gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
+              Automasi Event-Driven IF → THEN ({automationRules.length} aturan)
+            </span>
+            <div className="flex max-h-36 flex-col gap-1.5 overflow-y-auto">
+              {automationRules.map((rule) => (
+                <div
+                  key={rule.id}
+                  className="flex items-center justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[11px] font-semibold text-[var(--fg-primary)]">
+                      {rule.name}
+                    </div>
+                    <div className="truncate font-mono text-[9.5px] text-[var(--fg-muted)]">
+                      IF {rule.triggerType} ({rule.triggerValue}) · Cooldown {rule.cooldownMinutes}m
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await setAutomationRuleEnabled(rule.id, !rule.enabled);
+                        void hydrateEvolution();
+                      }}
+                      className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--fg-secondary)]"
+                    >
+                      {rule.enabled ? 'Aktif' : 'Jeda'}
+                    </button>
+                    {!rule.isBuiltin ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await removeAutomationRule(rule.id);
+                          void hydrateEvolution();
+                        }}
+                        className="rounded p-0.5 text-[var(--fg-muted)] hover:text-red-500"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <input
+              type="text"
+              value={newAutoName}
+              onChange={(e) => setNewAutoName(e.target.value)}
+              placeholder="Nama aturan (mis. Siapkan Workspace Figma)"
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <div className="grid grid-cols-2 gap-1.5">
+              <select
+                value={newAutoTrigger}
+                onChange={(e) =>
+                  setNewAutoTrigger(
+                    e.target.value as
+                      | 'app_opened'
+                      | 'downloads_clutter'
+                      | 'high_memory_pressure'
+                      | 'repeated_workflow_detected'
+                      | 'error_pattern_detected'
+                  )
+                }
+                className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--fg-primary)]"
+              >
+                <option value="app_opened">IF Aplikasi Dibuka</option>
+                <option value="downloads_clutter">IF Downloads Menumpuk</option>
+                <option value="high_memory_pressure">IF RAM Tinggi (%)</option>
+                <option value="error_pattern_detected">IF Error Terdeteksi</option>
+                <option value="repeated_workflow_detected">IF Pola Berulang</option>
+              </select>
+              <input
+                type="text"
+                value={newAutoValue}
+                onChange={(e) => setNewAutoValue(e.target.value)}
+                placeholder="Nilai pemicu (mis. figma / 85)"
+                className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--fg-primary)]"
+              />
+            </div>
+            <input
+              type="text"
+              value={newAutoPrompt}
+              onChange={(e) => setNewAutoPrompt(e.target.value)}
+              placeholder="THEN perintah agen (mis. Buka referensi aset & rapikan jendela)"
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                if (!newAutoName.trim() || !newAutoValue.trim() || !newAutoPrompt.trim()) return;
+                const res = await createAutomationRule({
+                  name: newAutoName,
+                  triggerType: newAutoTrigger,
+                  triggerValue: newAutoValue,
+                  actionPrompt: newAutoPrompt,
+                });
+                if (res.ok) {
+                  setNewAutoName('');
+                  setNewAutoValue('');
+                  setNewAutoPrompt('');
+                  pushToast('Aturan automasi event-driven ditambahkan!');
+                  void hydrateEvolution();
+                }
+              }}
+              className="fm-transition rounded-[7px] bg-[var(--accent)] px-3 py-1.5 text-[11px] font-medium text-[var(--accent-fg)]"
+            >
+              + Tambah Aturan Automasi
             </button>
           </div>
 
@@ -1977,9 +2313,36 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                   type="text"
                   value={geminiModel}
                   onChange={(e) => setGeminiModel(e.target.value)}
-                  placeholder="gemini-helium"
+                  placeholder="gemini-3.5-flash-lite"
                   className="mt-1.5 w-full rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
                 />
+              </div>
+
+              <div className="rounded-[8px] border border-purple-500/25 bg-purple-500/5 p-2.5">
+                <label htmlFor="reasoning-effort" className="text-[11.5px] font-semibold text-[var(--fg-primary)]">
+                  Effort Penalaran (Test-Time Compute)
+                </label>
+                <select
+                  id="reasoning-effort"
+                  value={reasoningEffort}
+                  onChange={(e) =>
+                    setReasoningEffort(e.target.value as 'balanced' | 'high' | 'extra_high')
+                  }
+                  className="mt-1 w-full rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+                >
+                  <option value="extra_high">Extra-High Effort (Best-of-3 + Verifier + Refinement — Optimal untuk Flash-Lite)</option>
+                  <option value="high">High Effort (Best-of-2 + Verifier)</option>
+                  <option value="balanced">Balanced (1 Panggilan Cepat)</option>
+                </select>
+                <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-[var(--fg-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={lockConfiguredModel}
+                    onChange={(e) => setLockConfiguredModel(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                  <span>Kunci model API terpilih (tetap di Flash-Lite tanpa eskalasi ke model lain)</span>
+                </label>
               </div>
             </section>
           ) : provider === 'openai' ? (

@@ -9,9 +9,11 @@ import {
   screen,
   session,
   Session,
+  dialog,
   shell,
   WebContents,
 } from 'electron';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { FloatingAgentController } from './agentFloatingWindow';
 import { CursorAgentManager } from './cursorAgent';
@@ -889,6 +891,64 @@ function registerIpcHandlers(): void {
     if (!proactiveScheduler) return { ok: false };
     const ok = await proactiveScheduler.runTaskNow(id);
     return { ok };
+  });
+  ipcMain.handle('fm:agent-run-benchmark', async () => cursorAgentManager.runSimulationBenchmark());
+  ipcMain.handle('fm:agent-automation-list', async () => cursorAgentManager.listAutomationRules());
+  ipcMain.handle('fm:agent-automation-add', async (_event, payload) =>
+    cursorAgentManager.addAutomationRule(payload)
+  );
+  ipcMain.handle(
+    'fm:agent-automation-toggle',
+    async (_event, payload: { id: string; enabled: boolean }) =>
+      cursorAgentManager.toggleAutomationRule(payload.id, payload.enabled)
+  );
+  ipcMain.handle('fm:agent-automation-delete', async (_event, id: string) =>
+    cursorAgentManager.deleteAutomationRule(id)
+  );
+  ipcMain.handle('fm:agent-initiatives-scan', async () => {
+    const windows = await desktopController.listWindows().catch(() => []);
+    return cursorAgentManager.scanProactiveInitiatives(windows);
+  });
+  ipcMain.handle('fm:agent-export-skill-bundle', async () => {
+    try {
+      const exported = await cursorAgentManager.exportPortableSkillBundleJson();
+      const targetWin = mainWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const saveRes = await dialog.showSaveDialog(targetWin as BrowserWindow, {
+        title: 'Ekspor Bundle Skill & Makro frameMuse',
+        defaultPath: `frameMuse-skills-${new Date().toISOString().slice(0, 10)}.json`,
+        filters: [{ name: 'frameMuse Skill Bundle (*.json)', extensions: ['json'] }],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, canceled: true };
+      }
+      await fs.writeFile(saveRes.filePath, exported.json, 'utf8');
+      return {
+        ok: true,
+        filePath: saveRes.filePath,
+        skillsCount: exported.skillsCount,
+        factsCount: exported.factsCount,
+        playbooksCount: exported.playbooksCount,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Gagal mengekspor bundle skill.' };
+    }
+  });
+  ipcMain.handle('fm:agent-import-skill-bundle', async () => {
+    try {
+      const targetWin = mainWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const openRes = await dialog.showOpenDialog(targetWin as BrowserWindow, {
+        title: 'Impor Bundle Skill & Makro frameMuse',
+        properties: ['openFile'],
+        filters: [{ name: 'frameMuse Skill Bundle (*.json)', extensions: ['json'] }],
+      });
+      if (openRes.canceled || !openRes.filePaths[0]) {
+        return { ok: false, canceled: true };
+      }
+      const rawJson = await fs.readFile(openRes.filePaths[0], 'utf8');
+      return await cursorAgentManager.importPortableSkillBundleJson(rawJson);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Gagal mengimpor bundle skill.' };
+    }
   });
 }
 

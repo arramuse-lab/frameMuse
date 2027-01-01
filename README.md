@@ -43,12 +43,16 @@ Speed and approval controls are available directly in the **Perintah** tab, on t
 - Destructive PowerShell commands (`Format-Volume`, `Clear-Disk`, `diskpart`, `shutdown`, `Remove-Item -Recurse -Force`, `Invoke-Expression`/`-enc`, credential access, `git push --force`, `git reset --hard`) are always **blocked by Zero-Trust rules**.
 - Sensitive prompts involving **CAPTCHA / human verification, login / 2FA / passwords, payments / financial transactions, and permanent deletion** always **pause for user confirmation**.
 
-## SuperAgent v4 capabilities
+## SuperAgent v4–v11 capabilities
 
 - **Multi-Agent Orchestration (`electron/multiAgentOrchestrator.ts`)**: Breaks goals into a verifiable Goal DAG (**Planner**), audits proposed actions before touching the OS (**Critic**), and tracks progress while inserting recovery nodes after 3 stalled attempts (**Verifier**).
 - **Set-of-Mark & Native Browser DOM Bridge (`electron/setOfMark.ts`, `electron/browserDomBridge.ts`)**: Prioritizes UIA elements as `[M1..Mn]` by focus and interactivity, executes direct WebContents `dom_action` calls, and detects CAPTCHAs for safe human handoff.
-- **System-1 / System-2 Cognitive Engine & 7 SOP Playbooks (`electron/cognitiveEngine.ts`, `knowledge/*.md`)**: Switches between fast execution and deeper reasoning based on task complexity, indexing 7 built-in playbooks (Windows/PowerShell, Programming/Git, Figma/UI/UX, Photoshop, Canva, CapCut/FFmpeg, Office) plus custom `.md` playbooks in `userData/knowledge/`.
-- **Evolution Tab & Proactive Scheduler (`electron/proactiveScheduler.ts`)**: Shows evolution level and indexed shard counts, edits custom `.md` playbooks in-app, and runs scheduled tasks only while the agent is idle.
+- **4-Layer Cognitive Architecture (`v5–v6`: `reflexRouter.ts`, `semanticActionCache.ts`, `cognitiveEngine.ts`, `metaCognition.ts`)**: Adds a zero-latency **System-0 Reflex Router** (`<50ms` deterministic launch/URL/diagnostics), **System-0.5 Semantic Action Cache** (`<15ms` verified replay), delta-aware context compression, Bayesian strategy bandit, and dual-model escalation.
+- **Self-Healing & Simulation Benchmark (`v7`: `selfHealingEngine.ts`, `dailyTaskBenchmark.ts`)**: Classifies runtime errors with bounded exponential backoff, stale-UIA target recovery, and a 12-scenario simulation suite (`npm run benchmark`).
+- **Live Scorecard & Cross-PC Skill Transfer (`v8`: `skillBundleTransfer.ts`)**: Runs the 12-scenario benchmark right inside the **Evolution** tab and exports/imports Zero-Trust redacted `.json` skill & playbook bundles between Windows PCs (2 MB limit, smart deduplicating merge).
+- **Extra-High-Effort Test-Time Compute (`v9`: `testTimeComputeEngine.ts`)**: Scales lightweight models (`gemini-3.5-flash-lite`, `gemini-helium`, `gpt-4o-mini`) with a 6-stage deliberation scaffold, parallel Best-of-3 specialist tournament, 7-criterion deterministic verifier + consensus voting, optional self-critique refinement pass, **Reasoning Effort** selector (`extra_high` / `high` / `balanced`), and **Model Lock**.
+- **Proactive Initiative & IF→THEN Automations (`v10`: `proactiveInitiativeEngine.ts`, `proactiveScheduler.ts`)**: Monitors local Windows telemetry (RAM pressure, `Downloads` clutter, active app, repeated workflows) with cooldown-protected rules (`suggest_first` default) plus periodic scheduled tasks while idle.
+- **21 Built-In Skills, 8 SOP Playbooks & CapCut Creative Template Mastery (`v11`: `knowledge/01..08*.md`)**: Adds the bundled CapCut template mastery playbook (9:16/16:9/1:1 ratios, beat sync splits, keyframe Graphs curves, Speed Curve + Optical Flow, Motion Blur masking transitions, Adjust/HSL/Vignette grading, Auto-Caption review + SFX, placeholder clips, and Post as Template) plus 2 one-click recipes.
 
 ## Memory and privacy
 
@@ -73,5 +77,6 @@ npm run electron:dev
 | `npm run dev` | Preview the UI in a browser without Windows desktop control |
 | `npm run typecheck` | Run TypeScript type checks |
 | `npm run build:all` | Build the React renderer and Electron main process |
+| `npm run benchmark` | Run the 12-scenario agent simulation benchmark |
 | `node --test` | Run the full test suite after `npm run build:all` |
 | `npm run electron:build:win` | Package the NSIS installer and portable `.exe` into `release/` |

@@ -142,6 +142,23 @@ const bridge: FrameMuseBridge = {
     ipcRenderer.invoke('fm:agent-schedule-toggle', payload),
   deleteScheduledTask: (id: string) => ipcRenderer.invoke('fm:agent-schedule-delete', id),
   runScheduledTaskNow: (id: string) => ipcRenderer.invoke('fm:agent-schedule-run-now', id),
+  runAgentBenchmark: () => ipcRenderer.invoke('fm:agent-run-benchmark'),
+  exportAgentSkillBundle: () => ipcRenderer.invoke('fm:agent-export-skill-bundle'),
+  importAgentSkillBundle: () => ipcRenderer.invoke('fm:agent-import-skill-bundle'),
+  listAutomationRules: () => ipcRenderer.invoke('fm:agent-automation-list'),
+  addAutomationRule: (payload: {
+    name: string;
+    triggerType: 'app_opened' | 'downloads_clutter' | 'high_memory_pressure' | 'repeated_workflow_detected' | 'error_pattern_detected';
+    triggerValue: string;
+    actionPrompt: string;
+    targetMode?: CursorAgentTargetMode;
+    autonomyMode?: 'suggest_first' | 'auto_safe_only';
+    cooldownMinutes?: number;
+  }) => ipcRenderer.invoke('fm:agent-automation-add', payload),
+  toggleAutomationRule: (payload: { id: string; enabled: boolean }) =>
+    ipcRenderer.invoke('fm:agent-automation-toggle', payload),
+  deleteAutomationRule: (id: string) => ipcRenderer.invoke('fm:agent-automation-delete', id),
+  scanProactiveInitiatives: () => ipcRenderer.invoke('fm:agent-initiatives-scan'),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>

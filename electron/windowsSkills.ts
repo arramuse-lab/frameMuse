@@ -319,6 +319,52 @@ export const BUILTIN_WINDOWS_SKILLS: WindowsSkillDefinition[] = [
 
   // ── 4. EXPERT MULTIMEDIA, VIDEO & AUDIO PRODUCTION ──────────────────────────
   {
+    id: 'win-capcut-creative-template-mastery',
+    name: 'CapCut Creative Template Mastery (Foundation & Evolving)',
+    category: 'multimedia',
+    skillTier: 'expert',
+    appPatterns: ['capcut', 'capcut desktop', 'capcut.exe'],
+    intentKeywords: [
+      'template capcut', 'capcut template', 'kreatif', 'beat sync', 'keyframe',
+      'graphs', 'smooth', 'ease in', 'ease out', 'velocity', 'speed curve',
+      'optical flow', 'slow motion', 'slowmo', 'masking', 'mask', 'motion blur',
+      'hsl', 'color grading', 'background removal', 'overlay', 'placeholder',
+      'post as template', 'jedag jedug', 'jedag-jedug', 'aesthetic vlog', 'cinematic',
+      'whoosh', 'beat drop', '9:16', '16:9', '1:1',
+    ],
+    shortcuts: [
+      'Ctrl+B (Split presisi buang jeda kosong)',
+      'M (Tambah Beat Marker sinkronisasi musik)',
+      'Alt+K / ikon berlian (Tambah Keyframe Position/Scale/Rotate/Opacity)',
+      'Ctrl+E (Export 1080p/60fps & Post as Template)',
+      'V / B (Select Mode vs Blade/Split Mode)',
+      'Ctrl+Z / Ctrl+Shift+Z (Undo / Redo cepat)',
+    ],
+    procedure: [
+      '1) Atur Rasio Aspek sesuai target platform: 9:16 (TikTok/Reels/Shorts), 16:9 (YouTube), atau 1:1 (Instagram Feed).',
+      '2) Impor audio/lagu tren terlebih dahulu, aktifkan Beat Sync / tandai ketukan beat, lalu impor klip dan potong presisi (Split Ctrl+B) membuang seluruh jeda kosong.',
+      '3) Terapkan Keyframe (Position/Scale/Rotate/Opacity) lalu wajib buka menu Graphs di antara 2 keyframe dan pilih Smooth atau Ease In/Out agar gerakan tidak kaku.',
+      '4) Untuk Velocity/Slow-Mo, buka Speed -> Curve (tarik atas cepat, bawah lambat) dan WAJIB aktifkan Optical Flow pada slow-motion ekstrem agar frame tetap mulus.',
+      '5) Buat transisi rapi (bawaan 0,3-0,6 detik) atau transisi manual kustom memakai Motion Blur (Pan/Zoom) dan Mask (garis/lingkaran/persegi) yang dianimasikan dengan keyframe.',
+      '6) Lakukan Visual Polish & Color Grading via Adjust (Contrast, Saturation, HSL, Vignette) untuk menyatukan warna antar klip; gunakan Background Removal & Overlay bila butuh kedalaman visual.',
+      '7) Tambahkan Auto-Caption (WAJIB koreksi ejaan manual) + teks animasi ringan + SFX transisi (whoosh / beat drop).',
+      '8) Jaga durasi template 15-30 detik, hindari tumpukan efek berlebihan, tandai Klip Placeholder yang dapat diganti pengguna lain, lalu Export / Post as Template dengan judul & tagar relevan.',
+    ],
+    pitfalls: [
+      'Membiarkan gerakan keyframe linear tanpa Graphs (Smooth / Ease In-Out) sehingga animasi terasa kaku/robotik.',
+      'Membuat slow-motion ekstrem tanpa mengaktifkan Optical Flow sehingga video patah-patah.',
+      'Durasi transisi terlalu panjang (>0.6 detik) atau efek menumpuk berlebihan sehingga template sulit dipersonalisasi pengguna lain.',
+      'Lupa mengoreksi typo pada hasil Auto-Caption atau lupa menandai Klip Placeholder sebelum Post as Template.',
+    ],
+    qualityChecks: [
+      'Rasio aspek cocok dengan target platform (9:16, 16:9, atau 1:1).',
+      'Seluruh perpindahan klip tepat pada ketukan beat tanpa jeda kosong.',
+      'Keyframe memakai kurva Graphs (Smooth/Ease) dan slow-mo memakai Optical Flow.',
+      'Durasi template berada di kisaran 15-30 detik dengan warna konsisten (Adjust/HSL) dan ejaan Auto-Caption sudah dikoreksi.',
+    ],
+    source: 'builtin',
+  },
+  {
     id: 'win-capcut-expert',
     name: 'Ahli CapCut Desktop Windows (Pro Timeline, Ripple Cut, Auto-Captions & Export)',
     category: 'multimedia',

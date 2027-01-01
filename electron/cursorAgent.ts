@@ -64,6 +64,35 @@ import {
   executeWebContentsDomAction,
   inspectWebContentsDom,
 } from './browserDomBridge';
+import {
+  computeAdaptiveSettleMs,
+  evaluateZeroLatencyReflex,
+  getAdaptiveCaptureProfile,
+} from './reflexRouter';
+import { SemanticActionCache } from './semanticActionCache';
+import {
+  selectOptimalModelForStep,
+  StrategyPerformanceTracker,
+} from './metaCognition';
+import { runDailyTaskSimulationBenchmark } from './dailyTaskBenchmark';
+import {
+  collectLiveSystemTelemetry,
+  ProactiveInitiativeManager,
+} from './proactiveInitiativeEngine';
+import {
+  buildExtraHighDeliberationBlock,
+  buildVerifierRefinementPrompt,
+  resolveTestTimeComputePlan,
+  scoreCandidateAction,
+  selectBestCandidateFromTournament,
+  type ScoredCandidate,
+} from './testTimeComputeEngine';
+import {
+  createSelfHealingBudget,
+  classifyAndPlanSelfHeal,
+  healStaleUiTarget,
+  resetConsecutiveHeals,
+} from './selfHealingEngine';
 import type {
   CursorAgentAction,
   CursorAgentActionType,
@@ -73,6 +102,7 @@ import type {
   CursorAgentProvider,
   CursorAgentRunRequest,
   CursorAgentRunStatus,
+  CursorAgentTargetMode,
   CursorAgentStateSnapshot,
   CursorAgentStepLog,
   CursorAgentStrategy,
@@ -102,6 +132,8 @@ interface PersistedAgentConfig {
   autoApprovePowerShell?: boolean;
   autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
+  reasoningEffort?: 'balanced' | 'high' | 'extra_high';
+  lockConfiguredModel?: boolean;
 }
 
 interface ResolvedSecrets {
@@ -159,6 +191,8 @@ const DEFAULT_CONFIG: PersistedAgentConfig = {
   autoApprovePowerShell: false,
   autoApproveConfirmations: false,
   shareProfileWithCloud: false,
+  reasoningEffort: 'extra_high',
+  lockConfiguredModel: true,
 };
 
 /**
@@ -712,6 +746,9 @@ export function formatActionSummary(action: CursorAgentAction): string {
 export class CursorAgentManager {
   private readonly host: CursorAgentHost;
   readonly memory = new AgentMemoryEngine();
+  private semanticCache: SemanticActionCache | null = null;
+  private strategyTracker: StrategyPerformanceTracker | null = null;
+  private initiativeManager: ProactiveInitiativeManager | null = null;
   private config: PersistedAgentConfig = { ...DEFAULT_CONFIG };
   private secrets: ResolvedSecrets = {
     geminiApiKey: '',
@@ -783,6 +820,11 @@ export class CursorAgentManager {
     }
     this.initialized = true;
     await this.memory.init();
+    const userDataDir = app.getPath('userData');
+    this.semanticCache = new SemanticActionCache(userDataDir);
+    this.strategyTracker = new StrategyPerformanceTracker(userDataDir);
+    this.initiativeManager = new ProactiveInitiativeManager(userDataDir);
+    await Promise.all([this.semanticCache.init(), this.strategyTracker.init(), this.initiativeManager.init()]);
     const cfgPath = this.getConfigPath();
     if (!existsSync(cfgPath)) {
       return;
@@ -858,6 +900,8 @@ export class CursorAgentManager {
       autoApprovePowerShell: Boolean(this.config.autoApprovePowerShell),
       autoApproveConfirmations: Boolean(this.config.autoApproveConfirmations),
       shareProfileWithCloud: Boolean(this.config.shareProfileWithCloud),
+      reasoningEffort: this.config.reasoningEffort ?? 'extra_high',
+      lockConfiguredModel: this.config.lockConfiguredModel !== false,
     };
   }
 
@@ -964,6 +1008,16 @@ export class CursorAgentManager {
       }
       if (typeof patch.shareProfileWithCloud === 'boolean') {
         this.config.shareProfileWithCloud = patch.shareProfileWithCloud;
+      }
+      if (
+        patch.reasoningEffort === 'balanced' ||
+        patch.reasoningEffort === 'high' ||
+        patch.reasoningEffort === 'extra_high'
+      ) {
+        this.config.reasoningEffort = patch.reasoningEffort;
+      }
+      if (typeof patch.lockConfiguredModel === 'boolean') {
+        this.config.lockConfiguredModel = patch.lockConfiguredModel;
       }
 
       await this.persistConfig();
@@ -1195,13 +1249,17 @@ export class CursorAgentManager {
     dailyBlueprint?: DailyTaskBlueprint;
     cognitiveContext?: CompiledCognitiveContext;
     multiAgentSession?: MultiAgentSessionState;
+    empiricalStrategyBlock?: string;
+    modelOverride?: string;
+    temperatureOverride?: number;
+    deliberationBlock?: string;
     blockedOnCurrentScreen: string[];
     loopIntervention?: string;
     extraUserNote?: string;
     signal: AbortSignal;
   }): Promise<CursorAgentAction> {
     const provider = this.config.provider;
-    const model = this.getActiveModel(this.config);
+    const model = params.modelOverride || this.getActiveModel(this.config);
 
     const som = buildSetOfMarkIndex(params.observation.uiElements, 60);
     const uiSummary = som.promptBlock;
@@ -1272,6 +1330,10 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       sections.push('', buildMultiAgentPromptBlock(params.multiAgentSession));
     }
 
+    if (params.empiricalStrategyBlock) {
+      sections.push('', params.empiricalStrategyBlock);
+    }
+
     if (params.cognitiveContext?.promptBlock) {
       sections.push('', params.cognitiveContext.promptBlock);
     }
@@ -1337,6 +1399,10 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       params.historyText || '(Belum ada aksi sebelumnya.)'
     );
 
+    if (params.deliberationBlock) {
+      sections.push('', params.deliberationBlock);
+    }
+
     if (params.extraUserNote) {
       sections.push('', `CATATAN TAMBAHAN PENGGUNA: ${params.extraUserNote}`);
     }
@@ -1371,7 +1437,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           schema: ACTION_JSON_SCHEMA,
         },
         generation_config: {
-          temperature: params.loopIntervention ? 0.35 : 0.2,
+          temperature: typeof params.temperatureOverride === 'number' ? params.temperatureOverride : (params.loopIntervention ? 0.35 : 0.2),
         },
         store: false,
       });
@@ -1400,7 +1466,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     const buildBody = (withJsonFormat: boolean) =>
       JSON.stringify({
         model,
-        temperature: params.loopIntervention ? 0.35 : 0.2,
+        temperature: typeof params.temperatureOverride === 'number' ? params.temperatureOverride : (params.loopIntervention ? 0.35 : 0.2),
         max_tokens: 640,
         ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}),
         messages: [
@@ -2119,6 +2185,103 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     return { ...stats, knowledgeDir };
   }
 
+  async runSimulationBenchmark() {
+    return runDailyTaskSimulationBenchmark();
+  }
+
+  async listAutomationRules() {
+    await this.init();
+    return this.initiativeManager?.listRules() ?? [];
+  }
+
+  async addAutomationRule(input: {
+    name: string;
+    triggerType: 'app_opened' | 'downloads_clutter' | 'high_memory_pressure' | 'repeated_workflow_detected' | 'error_pattern_detected';
+    triggerValue: string;
+    actionPrompt: string;
+    targetMode?: CursorAgentTargetMode;
+    autonomyMode?: 'suggest_first' | 'auto_safe_only';
+    cooldownMinutes?: number;
+  }) {
+    await this.init();
+    if (!this.initiativeManager) return { ok: false, error: 'Initiative Engine belum siap.' };
+    const rule = await this.initiativeManager.addRule(input);
+    return { ok: true, rule };
+  }
+
+  async toggleAutomationRule(id: string, enabled: boolean) {
+    await this.init();
+    const updated = await this.initiativeManager?.toggleRule(id, enabled);
+    return { ok: Boolean(updated) };
+  }
+
+  async deleteAutomationRule(id: string) {
+    await this.init();
+    const ok = (await this.initiativeManager?.deleteRule(id)) ?? false;
+    return { ok };
+  }
+
+  async scanProactiveInitiatives(openWindows: DesktopWindowInfo[] = []) {
+    await this.init();
+    if (!this.initiativeManager) return [];
+    const telemetry = await collectLiveSystemTelemetry();
+    const snap = this.memory.getSnapshot();
+    return this.initiativeManager.evaluate({
+      openWindows,
+      ramUsedPct: telemetry.ramUsedPct,
+      downloadsFileCount: telemetry.downloadsFileCount,
+      learnedSkills: snap.skills,
+      lastCompletedPrompt: this.state.status === 'completed' ? this.state.prompt : undefined,
+      lastArchetype: this.state.activeArchetype,
+    });
+  }
+
+  async exportPortableSkillBundleJson(): Promise<{
+    json: string;
+    skillsCount: number;
+    factsCount: number;
+    playbooksCount: number;
+  }> {
+    await this.init();
+    const userKnowledgeDir = path.join(app.getPath('userData'), 'knowledge');
+    const customPlaybooks: Array<{ filename: string; content: string }> = [];
+    try {
+      const entries = await fs.readdir(userKnowledgeDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          const content = await fs.readFile(path.join(userKnowledgeDir, entry.name), 'utf8');
+          customPlaybooks.push({ filename: entry.name, content });
+        }
+      }
+    } catch {
+      // No custom knowledge directory yet
+    }
+    const bundle = this.memory.exportPortableBundle(customPlaybooks);
+    return {
+      json: JSON.stringify(bundle, null, 2),
+      skillsCount: bundle.skills.length,
+      factsCount: bundle.facts.length,
+      playbooksCount: bundle.customPlaybooks.length,
+    };
+  }
+
+  async importPortableSkillBundleJson(rawJson: string) {
+    await this.init();
+    const { result, playbooksToSave } = await this.memory.importPortableBundle(rawJson);
+    if (!result.ok) {
+      return result;
+    }
+    let savedPlaybooks = 0;
+    for (const pb of playbooksToSave) {
+      const saved = await this.saveKnowledgePlaybook(pb.filename, pb.content);
+      if (saved.ok) savedPlaybooks += 1;
+    }
+    return {
+      ...result,
+      importedPlaybooks: savedPlaybooks,
+    };
+  }
+
   async startRun(
     request: CursorAgentRunRequest
   ): Promise<{ ok: boolean; runId?: string; error?: string }> {
@@ -2247,6 +2410,15 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       (el) => el.id.toLowerCase() === action.element_id!.toLowerCase()
     );
     if (!targetEl) {
+      const healed = healStaleUiTarget(action, uiElements);
+      if (healed) {
+        return {
+          ...action,
+          element_id: healed.elementId,
+          x: healed.x,
+          y: healed.y,
+        };
+      }
       return action;
     }
     const cx = clamp1000((targetEl.normX + targetEl.normW / 2) * 1000);
@@ -2290,6 +2462,9 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     const wm = createWorkingMemory(runId);
     const memParams = this.memory.getParameters();
     let dailyBlueprint = analyzeDailyTaskIntent(request.prompt);
+    const selfHealBudget = createSelfHealingBudget(6, 3);
+    this.state.selfHealsCount = 0;
+    this.state.lastSelfHealNote = undefined;
     const multiAgentSession = createMultiAgentPlan(request.prompt, dailyBlueprint);
     this.state.multiAgentDag = multiAgentSession.nodes.map((n) => ({
       id: n.id,
@@ -2299,6 +2474,59 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     }));
     this.state.criticVerdict = multiAgentSession.lastCriticVerdict;
     this.state.verifierScore = multiAgentSession.verifierScore;
+    let reflexHits = 0;
+    let totalStepMs = 0;
+    let completedStepsTiming = 0;
+    let sameAppStepCount = 0;
+    this.state.reflexHits = 0;
+    this.state.lastStepMs = undefined;
+    this.state.avgStepMs = undefined;
+
+    // ── System-0 Zero-Latency Reflex Fast-Path (0 LLM calls for deterministic Step 1) ──
+    const reflex = evaluateZeroLatencyReflex(request.prompt, this.memory.getSnapshot().skills);
+    if (reflex.matched && reflex.action && !this.config.requireApproval) {
+      const reflexStart = Date.now();
+      const summary = formatActionSummary(reflex.action);
+      const stepEntry: CursorAgentStepLog = {
+        id: `${runId}-reflex-1`,
+        step: 1,
+        timestamp: reflexStart,
+        thought: reflex.action.thought,
+        action: reflex.action,
+        summary: `⚡ ${reflex.reflexName}: ${summary}`,
+        status: 'pending',
+        targetLabel: this.state.currentTargetLabel,
+        strategy: reflex.action.strategy,
+      };
+      this.state.steps.push(stepEntry);
+      this.state.stepCount = 1;
+      this.emitState();
+
+      try {
+        const initialTarget = await this.resolveInitialTarget(request);
+        const execResult = await this.executeAction(reflex.action, initialTarget, signal, wm, []);
+        const elapsed = Math.max(1, Date.now() - reflexStart);
+        reflexHits += 1;
+        totalStepMs += elapsed;
+        completedStepsTiming += 1;
+        stepEntry.status = reflex.kind === 'direct_done' ? 'done' : 'executed';
+        stepEntry.stateChanged = true;
+        stepEntry.resultNote = `${execResult.note} (⚡ Reflex ${elapsed}ms)`;
+        this.state.reflexHits = reflexHits;
+        this.state.lastStepMs = elapsed;
+        this.state.avgStepMs = Math.round(totalStepMs / completedStepsTiming);
+
+        if (reflex.kind === 'direct_done') {
+          this.state.finalMessage = reflex.completionMessage || execResult.note;
+          this.setStatus('completed');
+          return;
+        }
+        await sleep(computeAdaptiveSettleMs(reflex.action.action, this.config.stepDelayMs, this.config.fastMode !== false), signal);
+      } catch {
+        // Non-fatal: fall through seamlessly to normal vision+LLM loop
+        stepEntry.status = 'error';
+      }
+    }
     let externalShards: KnowledgeShard[] = [];
     let externalDiskLines = 0;
     try {
@@ -2384,6 +2612,20 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             prevAction.action === 'wait';
 
           prevStepEntry.stateChanged = stateChanged;
+          if (!request.incognito && prevObservation) {
+            void this.semanticCache?.recordOutcome({
+              appContext: prevObservation.activeAppContext,
+              visualDigest: prevObservation.visualFingerprint.digest,
+              intent: request.prompt,
+              action: prevAction,
+              succeeded: stateChanged,
+            });
+            void this.strategyTracker?.recordOutcome(
+              prevObservation.activeAppContext,
+              prevAction.strategy,
+              stateChanged
+            );
+          }
           const verReport = verifyPostActionAndAdvanceDag({
             session: multiAgentSession,
             action: prevAction,
@@ -2464,6 +2706,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
                 : undefined,
             topK: 3,
           });
+          sameAppStepCount = observation.activeAppContext === lastRetrievedApp ? sameAppStepCount + 1 : 0;
           lastRetrievedApp = observation.activeAppContext;
           for (const sk of retrievedMemory.skills) {
             wm.appliedSkillIds.add(sk.id);
@@ -2526,30 +2769,220 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           recentSteps: this.state.steps.slice(-4),
           blueprint: dailyBlueprint,
           externalShards,
+          isContinuationStep: step > 1 && sameAppStepCount >= 1,
+        });
+        const stepStartMs = Date.now();
+        void getAdaptiveCaptureProfile({
+          cognitiveMode: cognitiveContext.cognitiveMode,
+          hasRichStructuredElements: observation.uiElements.length >= 6 || Boolean(observation.domPromptBlock),
+          activeAppContext: observation.activeAppContext,
         });
         this.state.cognitiveMode = cognitiveContext.cognitiveMode;
         this.state.compiledShardsCount = cognitiveContext.selectedShards.length;
         this.state.knowledgeLinesIndexed = externalDiskLines;
         this.emitState();
 
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const rawProposed = await this.requestNextActionFromModel({
-            prompt: request.prompt,
-            step,
-            maxSteps: this.config.maxSteps,
-            observation,
-            context,
-            historyText: recentHistory,
-            workingMemory: wm,
-            retrievedMemory,
-            dailyBlueprint,
-            cognitiveContext,
-            multiAgentSession,
-            blockedOnCurrentScreen,
-            loopIntervention,
-            extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
-            signal,
+        const empiricalStrategyBlock =
+          this.strategyTracker?.buildEmpiricalPolicyBlock(observation.activeAppContext) || '';
+        const activeConfiguredModel = this.getActiveModel(this.config);
+        const ttcPlan = resolveTestTimeComputePlan({
+          provider: this.config.provider,
+          model: activeConfiguredModel,
+          reasoningEffort: this.config.reasoningEffort ?? 'extra_high',
+          lockConfiguredModel: this.config.lockConfiguredModel !== false,
+          cognitiveMode: cognitiveContext.cognitiveMode,
+          step,
+          noChangeStreak: wm.noChangeStreak,
+          replanCount: multiAgentSession.replanCount,
+        });
+        const modelRoute = selectOptimalModelForStep({
+          provider: this.config.provider,
+          configuredModel: activeConfiguredModel,
+          cognitiveMode: cognitiveContext.cognitiveMode,
+          noChangeStreak: wm.noChangeStreak,
+          replanCount: multiAgentSession.replanCount,
+          lockConfiguredModel: ttcPlan.lockModel,
+        });
+
+        // ── System-0.5 Perceptual-Semantic Zero-LLM Replay (<15ms) ──
+        if (!request.incognito && wm.noChangeStreak === 0 && this.semanticCache) {
+          const replay = this.semanticCache.lookupVerifiedReplay({
+            appContext: observation.activeAppContext,
+            visualDigest: observation.visualFingerprint.digest,
+            intent: request.prompt,
           });
+          if (replay.hit && replay.entry) {
+            proposed = {
+              ...replay.entry.action,
+              thought: `⚡ Semantic Replay (${Math.round(replay.similarity * 100)}% cocok, ${replay.entry.hits}x terverifikasi): ${replay.entry.action.thought}`,
+            };
+            reflexHits += 1;
+            this.state.reflexHits = reflexHits;
+          }
+        }
+
+        for (let attempt = 0; attempt < 3 && !proposed; attempt += 1) {
+          let rawProposed: CursorAgentAction;
+          try {
+            if (ttcPlan.candidateCount > 1 && attempt === 0) {
+              const rankedEmpirical = this.strategyTracker?.getRankedStrategies(observation.activeAppContext) ?? [];
+              const topEmpiricalStrategy = rankedEmpirical[0]?.strategy;
+              const lastEmpirical = rankedEmpirical[rankedEmpirical.length - 1];
+              const avoidEmpiricalStrategy =
+                lastEmpirical && lastEmpirical.winRatePct < 55 ? lastEmpirical.strategy : undefined;
+
+              const settled = await Promise.allSettled(
+                ttcPlan.candidates.map(async (spec) => {
+                  const candidateAction = await this.requestNextActionFromModel({
+                    prompt: request.prompt,
+                    step,
+                    maxSteps: this.config.maxSteps,
+                    observation,
+                    context,
+                    historyText: recentHistory,
+                    workingMemory: wm,
+                    retrievedMemory,
+                    dailyBlueprint,
+                    cognitiveContext,
+                    multiAgentSession,
+                    empiricalStrategyBlock,
+                    modelOverride: modelRoute.escalated ? modelRoute.model : undefined,
+                    temperatureOverride: spec.temperature,
+                    deliberationBlock: ttcPlan.enableDeepDeliberation
+                      ? buildExtraHighDeliberationBlock(spec.lensInstruction)
+                      : spec.lensInstruction,
+                    blockedOnCurrentScreen,
+                    loopIntervention,
+                    extraUserNote: extraUserNote || undefined,
+                    signal,
+                  });
+                  return scoreCandidateAction({
+                    spec,
+                    action: candidateAction,
+                    uiElements: observation.uiElements,
+                    multiAgentSession,
+                    step,
+                    noChangeStreak: wm.noChangeStreak,
+                    recentSteps: this.state.steps.slice(-4),
+                    blockedOnCurrentScreen,
+                    topEmpiricalStrategy,
+                    avoidEmpiricalStrategy,
+                  });
+                })
+              );
+
+              const scoredCandidates: ScoredCandidate[] = [];
+              let firstRejectedErr: unknown = null;
+              for (const res of settled) {
+                if (res.status === 'fulfilled') {
+                  scoredCandidates.push(res.value);
+                } else if (!firstRejectedErr) {
+                  firstRejectedErr = res.reason;
+                }
+              }
+              if (scoredCandidates.length === 0) {
+                throw firstRejectedErr ?? new Error('Semua kandidat Test-Time Compute gagal.');
+              }
+
+              const tournament = selectBestCandidateFromTournament(
+                scoredCandidates,
+                ttcPlan.minAcceptableScore
+              );
+              let bestCandidate = tournament.winner;
+              this.state.ttcTelemetry = tournament.telemetryLabel;
+
+              if (tournament.needsRefinement && ttcPlan.enableRefinementPass && !signal.aborted) {
+                try {
+                  const refinedAction = await this.requestNextActionFromModel({
+                    prompt: request.prompt,
+                    step,
+                    maxSteps: this.config.maxSteps,
+                    observation,
+                    context,
+                    historyText: recentHistory,
+                    workingMemory: wm,
+                    retrievedMemory,
+                    dailyBlueprint,
+                    cognitiveContext,
+                    multiAgentSession,
+                    empiricalStrategyBlock,
+                    modelOverride: modelRoute.escalated ? modelRoute.model : undefined,
+                    temperatureOverride: 0.14,
+                    deliberationBlock: buildVerifierRefinementPrompt(bestCandidate),
+                    blockedOnCurrentScreen,
+                    loopIntervention,
+                    extraUserNote: extraUserNote || undefined,
+                    signal,
+                  });
+                  const refinedScored = scoreCandidateAction({
+                    spec: {
+                      id: 'c-refined',
+                      lens: 'deterministic_cli',
+                      temperature: 0.14,
+                      lensInstruction: '',
+                    },
+                    action: refinedAction,
+                    uiElements: observation.uiElements,
+                    multiAgentSession,
+                    step,
+                    noChangeStreak: wm.noChangeStreak,
+                    recentSteps: this.state.steps.slice(-4),
+                    blockedOnCurrentScreen,
+                    topEmpiricalStrategy,
+                    avoidEmpiricalStrategy,
+                  });
+                  if (refinedScored.score >= bestCandidate.score) {
+                    bestCandidate = refinedScored;
+                    this.state.ttcTelemetry = `TTC Refined · Skor ${refinedScored.score}/100`;
+                  }
+                } catch {
+                  // Keep tournament winner if refinement call fails
+                }
+              }
+              rawProposed = bestCandidate.action;
+            } else {
+              this.state.ttcTelemetry = ttcPlan.enableDeepDeliberation ? ttcPlan.label : undefined;
+              rawProposed = await this.requestNextActionFromModel({
+                prompt: request.prompt,
+                step,
+                maxSteps: this.config.maxSteps,
+                observation,
+                context,
+                historyText: recentHistory,
+                workingMemory: wm,
+                retrievedMemory,
+                dailyBlueprint,
+                cognitiveContext,
+                multiAgentSession,
+                empiricalStrategyBlock,
+                modelOverride: modelRoute.escalated ? modelRoute.model : undefined,
+                deliberationBlock: ttcPlan.enableDeepDeliberation
+                  ? buildExtraHighDeliberationBlock()
+                  : undefined,
+                blockedOnCurrentScreen,
+                loopIntervention,
+                extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
+                signal,
+              });
+            }
+          } catch (modelErr) {
+            const heal = classifyAndPlanSelfHeal({
+              error: modelErr,
+              phase: 'model',
+              budget: selfHealBudget,
+            });
+            if (!heal.recoverable || attempt >= 2) {
+              throw modelErr;
+            }
+            this.state.selfHealsCount = selfHealBudget.totalHeals;
+            this.state.lastSelfHealNote = heal.summary;
+            loopIntervention = heal.correctivePrompt;
+            this.emitState();
+            if (heal.backoffMs > 0) {
+              await sleep(heal.backoffMs, signal);
+            }
+            continue;
+          }
 
           if (signal.aborted || this.activeRunId !== runId) {
             return;
@@ -2834,9 +3267,33 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         let execResult: Awaited<ReturnType<CursorAgentManager['executeAction']>>;
         try {
           execResult = await this.executeAction(proposed, target, signal, wm, observation.uiElements);
+        } catch (execErr) {
+          const heal = classifyAndPlanSelfHeal({
+            error: execErr,
+            phase: 'execution',
+            budget: selfHealBudget,
+            failedAction: proposed,
+          });
+          if (!heal.recoverable) {
+            throw execErr;
+          }
+          this.state.selfHealsCount = selfHealBudget.totalHeals;
+          this.state.lastSelfHealNote = heal.summary;
+          stepEntry.status = 'error';
+          stepEntry.resultNote = heal.summary;
+          extraUserNote = heal.correctivePrompt;
+          this.emitState();
+          if (heal.backoffMs > 0) {
+            await sleep(heal.backoffMs, signal);
+          }
+          prevObservation = observation;
+          prevStepEntry = stepEntry;
+          prevAction = proposed;
+          continue;
         } finally {
           this.host.afterAction?.();
         }
+        resetConsecutiveHeals(selfHealBudget);
         target = execResult.nextTarget;
         if (!request.incognito && !signal.aborted && target.processName &&
             (proposed.action === 'launch_app' || proposed.action === 'switch_window') &&
@@ -2874,7 +3331,13 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             : this.config.fastMode !== false && isFastAction
             ? Math.min(this.config.stepDelayMs, 140)
             : Math.max(this.config.stepDelayMs, 180);
-        await sleep(settleDelayMs, signal);
+        const elapsedMs = Math.max(1, Date.now() - stepStartMs);
+        totalStepMs += elapsedMs;
+        completedStepsTiming += 1;
+        this.state.lastStepMs = elapsedMs;
+        this.state.avgStepMs = Math.round(totalStepMs / completedStepsTiming);
+        const adaptiveMs = computeAdaptiveSettleMs(proposed.action, this.config.stepDelayMs, this.config.fastMode !== false);
+        await sleep(Math.min(settleDelayMs, adaptiveMs), signal);
       }
 
       if (!signal.aborted && this.activeRunId === runId) {

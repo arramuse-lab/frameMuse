@@ -43,12 +43,16 @@ Pengaturan kecepatan dan persetujuan tersedia cepat di tab **Perintah**, langsun
 - Perintah PowerShell destruktif fatal (`Format-Volume`, `Clear-Disk`, `diskpart`, `shutdown`, `Remove-Item -Recurse -Force`, `Invoke-Expression`/`-enc`, akses kredensial, `git push --force`, `git reset --hard`) selalu **diblokir Zero-Trust**.
 - Permintaan sensitif seperti **CAPTCHA / verifikasi manusia, login / 2FA / kata sandi, pembayaran / transaksi finansial, dan penghapusan permanen** selalu **menjeda untuk konfirmasi pengguna**.
 
-## Kemampuan SuperAgent v4
+## Kemampuan SuperAgent v4–v11
 
 - **Orkestrasi Multi-Agen (`electron/multiAgentOrchestrator.ts`)**: Memecah perintah ke Goal DAG terverifikasi (**Planner**), mengaudit aksi sebelum menyentuh OS (**Critic**), serta menilai progres & menyisipkan jalur pemulihan otomatis bila buntu 3 kali (**Verifier**).
 - **Set-of-Mark & Native Browser DOM Bridge (`electron/setOfMark.ts`, `electron/browserDomBridge.ts`)**: Indeks elemen UIA `[M1..Mn]` terurut prioritas fokus dan aksi `dom_action` langsung di WebContents beserta deteksi CAPTCHA otomatis.
-- **Mesin Kognitif System-1/System-2 & 7 Playbook SOP (`electron/cognitiveEngine.ts`, `knowledge/*.md`)**: Otomatis memilih mode cepat atau penalaran mendalam sesuai kompleksitas, mengindeks 7 bundel playbook bawaan (Windows/PowerShell, Programming/Git, Figma/UI/UX, Photoshop, Canva, CapCut/FFmpeg, Office) ditambah playbook kustom `.md` di `userData/knowledge/`.
-- **Tab Evolusi & Penjadwal Proaktif (`electron/proactiveScheduler.ts`)**: Memantau level evolusi & jumlah shard pengetahuan, mengedit playbook `.md` langsung dari aplikasi, dan menjadwalkan tugas otomatis berkala saat agen sedang idle.
+- **Arsitektur Kognitif 4-Lapis (`v5–v6`: `reflexRouter.ts`, `semanticActionCache.ts`, `cognitiveEngine.ts`, `metaCognition.ts`)**: **System-0 Reflex Router** (`<50ms` tanpa LLM untuk tugas deterministik), **System-0.5 Semantic Action Cache** (`<15ms` replay terverifikasi), kompresi konteks delta, bandit strategi Bayesian, dan eskalasi dual-model.
+- **Self-Healing & Benchmark Simulasi (`v7`: `selfHealingEngine.ts`, `dailyTaskBenchmark.ts`)**: Klasifikasi galat otomatis dengan backoff terbatas, pemulihan elemen UIA *stale*, dan 12 skenario simulasi (`npm run benchmark`).
+- **Scorecard Live & Transfer Bundle Skill Antar-PC (`v8`: `skillBundleTransfer.ts`)**: Tombol **Jalankan Benchmark** 1-klik di tab **Evolution**, serta ekspor/impor `.json` (`frameMuse-skill-bundle-v1`, maks 2 MB) dengan redaksi rahasia otomatis dan penggabungan cerdas.
+- **Test-Time Compute Extra-High (`v9`: `testTimeComputeEngine.ts`)**: Meningkatkan reliabilitas model ringan (`gemini-3.5-flash-lite`, `gemini-helium`, `gpt-4o-mini`) lewat scaffold 6 tahap, turnamen paralel **Best-of-3**, verifier deterministik 7 kriteria + konsensus, *self-critique refinement*, pilihan effort (`extra_high` / `high` / `balanced`), dan **Model Lock**.
+- **Inisiatif Proaktif & Aturan IF→THEN (`v10`: `proactiveInitiativeEngine.ts`, `proactiveScheduler.ts`)**: Pemindaian telemetri lokal (RAM, tumpukan `Downloads`, aplikasi aktif, pola kerja berulang) dengan mode `suggest_first` default, *cooldown* anti-spam, serta penjadwal tugas berkala saat idle.
+- **21 Skill Bawaan, 8 Playbook SOP & CapCut Creative Template Mastery (`v11`: `knowledge/01..08*.md`)**: Menambah playbook template kreatif CapCut (rasio 9:16/16:9/1:1, beat sync `Ctrl+B`, keyframe **Graphs**, **Speed Curve + Optical Flow**, transisi Motion Blur + Masking, Adjust/HSL/Vignette, koreksi Auto-Caption + SFX, Klip Placeholder, dan Post as Template) serta 2 resep 1-klik baru.
 
 ## Memori dan privasi
 
@@ -73,5 +77,6 @@ npm run electron:dev
 | `npm run dev` | Pratinjau antarmuka di browser tanpa kontrol desktop Windows |
 | `npm run typecheck` | Periksa tipe TypeScript |
 | `npm run build:all` | Kompilasi antarmuka React dan proses Electron |
+| `npm run benchmark` | Jalankan 12 skenario benchmark simulasi agen |
 | `node --test` | Jalankan seluruh pengujian setelah `npm run build:all` |
 | `npm run electron:build:win` | Buat installer dan versi portable di folder `release/` |

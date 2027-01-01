@@ -165,6 +165,7 @@ export function compileDynamicPromptContext(params: {
   recentSteps: CursorAgentStepLog[];
   blueprint?: DailyTaskBlueprint;
   externalShards?: KnowledgeShard[];
+  isContinuationStep?: boolean;
 }): CompiledCognitiveContext {
   const cognitiveMode = selectCognitiveMode({
     prompt: params.prompt,
@@ -181,7 +182,9 @@ export function compileDynamicPromptContext(params: {
     recentSteps: params.recentSteps,
   });
 
-  const tokenBudgetChars = getProviderPromptBudgetChars(params.provider);
+  const rawBudget = getProviderPromptBudgetChars(params.provider);
+  const deltaCompact = Boolean(params.isContinuationStep && params.noChangeStreak === 0 && params.strategyFailureCount === 0);
+  const tokenBudgetChars = deltaCompact ? Math.round(rawBudget * 0.55) : rawBudget;
   const allShards = [
     ...BUILTIN_KNOWLEDGE_SHARDS,
     ...(params.externalShards ?? []),
@@ -233,7 +236,8 @@ export function compileDynamicPromptContext(params: {
   }
 
   let usedChars = lines.join('\n').length;
-  const maxShards = params.provider === 'gemini' ? 7 : params.provider === 'openai' ? 5 : 3;
+  const baseMaxShards = params.provider === 'gemini' ? 7 : params.provider === 'openai' ? 5 : 3;
+  const maxShards = deltaCompact ? Math.max(2, Math.floor(baseMaxShards / 2)) : baseMaxShards;
 
   for (const { shard } of scored) {
     if (selectedShards.length >= maxShards) break;

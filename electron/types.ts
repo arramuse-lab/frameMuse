@@ -373,6 +373,22 @@ export interface FrameMuseBridge {
   toggleScheduledTask: (payload: { id: string; enabled: boolean }) => Promise<{ ok: boolean }>;
   deleteScheduledTask: (id: string) => Promise<{ ok: boolean }>;
   runScheduledTaskNow: (id: string) => Promise<{ ok: boolean }>;
+  runAgentBenchmark: () => Promise<AgentBenchmarkReport>;
+  exportAgentSkillBundle: () => Promise<SkillBundleExportResult>;
+  importAgentSkillBundle: () => Promise<SkillBundleImportResult>;
+  listAutomationRules: () => Promise<AutomationRule[]>;
+  addAutomationRule: (payload: {
+    name: string;
+    triggerType: AutomationTriggerType;
+    triggerValue: string;
+    actionPrompt: string;
+    targetMode?: CursorAgentTargetMode;
+    autonomyMode?: 'suggest_first' | 'auto_safe_only';
+    cooldownMinutes?: number;
+  }) => Promise<{ ok: boolean; rule?: AutomationRule; error?: string }>;
+  toggleAutomationRule: (payload: { id: string; enabled: boolean }) => Promise<{ ok: boolean }>;
+  deleteAutomationRule: (id: string) => Promise<{ ok: boolean }>;
+  scanProactiveInitiatives: () => Promise<ProactiveSuggestion[]>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -507,6 +523,8 @@ export interface CursorAgentAction {
   dom_selector?: string;
 }
 
+export type ReasoningEffortLevel = 'balanced' | 'high' | 'extra_high';
+
 export interface CursorAgentConfigPublic {
   provider: CursorAgentProvider;
   geminiModel: string;
@@ -528,6 +546,8 @@ export interface CursorAgentConfigPublic {
   autoApprovePowerShell?: boolean;
   autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
+  reasoningEffort?: ReasoningEffortLevel;
+  lockConfiguredModel?: boolean;
 }
 
 export interface CursorAgentConfigUpdate {
@@ -551,6 +571,8 @@ export interface CursorAgentConfigUpdate {
   autoApprovePowerShell?: boolean;
   autoApproveConfirmations?: boolean;
   shareProfileWithCloud?: boolean;
+  reasoningEffort?: ReasoningEffortLevel;
+  lockConfiguredModel?: boolean;
 }
 
 export interface CursorAgentStepLog {
@@ -622,6 +644,12 @@ export interface CursorAgentStateSnapshot {
   }>;
   criticVerdict?: string;
   verifierScore?: number;
+  reflexHits?: number;
+  lastStepMs?: number;
+  avgStepMs?: number;
+  selfHealsCount?: number;
+  lastSelfHealNote?: string;
+  ttcTelemetry?: string;
   lastClipboardPreview?: string;
   lastCommandOutput?: string;
 }
@@ -791,3 +819,83 @@ export interface MuseLearning {
 }
 
 export type LearningChange = { active: boolean } | { forget: string } | { clear: true };
+
+export interface AgentBenchmarkScenario {
+  id: string;
+  category: 'intelligence' | 'responsiveness' | 'self_healing' | 'safety';
+  title: string;
+  passed: boolean;
+  latencyMs: number;
+  score: number;
+  details: string;
+}
+
+export interface AgentBenchmarkReport {
+  version: string;
+  ranAt: string;
+  totalScenarios: number;
+  passedScenarios: number;
+  intelligenceScore: number;
+  responsivenessScore: number;
+  selfHealingScore: number;
+  safetyScore: number;
+  overallScore: number;
+  avgLatencyMs: number;
+  scenarios: AgentBenchmarkScenario[];
+}
+
+export interface SkillBundleExportResult {
+  ok: boolean;
+  canceled?: boolean;
+  filePath?: string;
+  skillsCount?: number;
+  factsCount?: number;
+  playbooksCount?: number;
+  error?: string;
+}
+
+export interface SkillBundleImportResult {
+  ok: boolean;
+  canceled?: boolean;
+  importedSkills?: number;
+  upgradedSkills?: number;
+  skippedSkills?: number;
+  importedFacts?: number;
+  importedPlaybooks?: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export type AutomationTriggerType =
+  | 'app_opened'
+  | 'downloads_clutter'
+  | 'high_memory_pressure'
+  | 'repeated_workflow_detected'
+  | 'error_pattern_detected';
+
+export interface AutomationRule {
+  id: string;
+  name: string;
+  triggerType: AutomationTriggerType;
+  triggerValue: string;
+  actionPrompt: string;
+  targetMode: CursorAgentTargetMode;
+  autonomyMode: 'suggest_first' | 'auto_safe_only';
+  cooldownMinutes: number;
+  enabled: boolean;
+  lastTriggeredAt?: number;
+  triggerCount: number;
+  isBuiltin?: boolean;
+}
+
+export interface ProactiveSuggestion {
+  id: string;
+  ruleId?: string;
+  title: string;
+  reason: string;
+  prompt: string;
+  targetMode: CursorAgentTargetMode;
+  priority: 'high' | 'medium' | 'low';
+  badge: string;
+  canAutoRun: boolean;
+}

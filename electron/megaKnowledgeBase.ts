@@ -220,6 +220,24 @@ export const BUILTIN_KNOWLEDGE_SHARDS: KnowledgeShard[] = [
       'Workflow CapCut Desktop Windows: (1) Aktifkan Proxy untuk 4K, (2) KUNCI track musik A2 sebelum ripple cut A-roll V1 agar lagu tidak terpotong, (3) Gunakan `Ctrl+B` (split tetap di Select mode) atau `Q`/`W` (ripple trim kiri/kanan) dan `Ctrl+Shift+D` (ripple delete), (4) JEBAKAN: jika menekan `B` (Blade), segera tekan `A` untuk kembali ke Select Arrow; jika `Ctrl+B` macet, tekan `Esc` untuk keluar dari fokus teks.',
   },
   {
+    id: 'capcut-creative-template-mastery',
+    domain: 'capcut',
+    title: 'CapCut Creative Template Mastery (Beat Sync, Keyframe Graphs, Velocity Optical Flow, Masking & HSL)',
+    priority: 10,
+    tags: [
+      'capcut', 'template', 'kreatif', 'beat', 'sync', 'keyframe', 'graph', 'graphs',
+      'smooth', 'ease', 'velocity', 'curve', 'optical', 'flow', 'slowmo', 'mask',
+      'masking', 'motion', 'blur', 'hsl', 'adjust', 'overlay', 'placeholder',
+      'jedag', 'aesthetic', 'vlog', 'cinematic', 'whoosh', 'reels', 'tiktok',
+    ],
+    content: [
+      '• Persiapan Template: pilih rasio 9:16 (TikTok/Reels), 16:9 (YouTube), atau 1:1 (Feed IG); potong jeda kosong (Ctrl+B) dan sinkronkan perpindahan klip ke Beat Sync musik.',
+      '• Teknik Kreatif Inti: pasang Keyframe (Position/Scale/Rotate/Opacity) lalu wajib terapkan kurva Graphs (Smooth / Ease In-Out); untuk Velocity pakai Speed -> Curve + wajib aktifkan Optical Flow saat slow-motion ekstrem.',
+      '• Transisi & Visual Polish: durasi transisi bawaan 0,3-0,6 detik atau buat transisi kustom via Motion Blur (Pan/Zoom) dan Mask ber-keyframe; samakan warna lewat Adjust/HSL/Vignette + Overlay/Background Removal.',
+      '• Teks, Audio & Publikasi: koreksi manual ejaan Auto-Caption, sisipkan SFX whoosh/beat drop, jaga durasi 15-30 detik agar fleksibel, tandai Klip Placeholder, lalu Export / Post as Template.',
+    ].join('\n'),
+  },
+  {
     id: 'capcut-captions-audio-export',
     domain: 'capcut',
     title: 'CapCut Auto-Captions SRT, Voice Cleanup & Export Codec Optimal',

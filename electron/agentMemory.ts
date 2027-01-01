@@ -4,6 +4,14 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_AGENT_MEMORY_MD } from './defaultMemory';
+import {
+  createPortableSkillBundle,
+  mergeSkillBundleIntoLists,
+  parseAndValidateSkillBundle,
+  type PortablePlaybookEntry,
+  type PortableSkillBundle,
+  type SkillBundleMergeResult,
+} from './skillBundleTransfer';
 import { BUILTIN_WINDOWS_SKILLS, selectRelevantWindowsSkills } from './windowsSkills';
 import type {
   AgentMemoryEpisode,
@@ -549,6 +557,7 @@ export class AgentMemoryEngine {
     } catch {
       this.store = { version: 2, skills: [], episodes: [], facts: [], anchors: [], totalRunsLearned: 0 };
     }
+
   }
 
   private async persistStore(): Promise<void> {
@@ -1226,5 +1235,64 @@ export class AgentMemoryEngine {
     if (dirty) {
       await this.persistStore();
     }
+  }
+
+  exportPortableBundle(customPlaybooks: PortablePlaybookEntry[] = []): PortableSkillBundle {
+    return createPortableSkillBundle({
+      skills: this.store.skills,
+      facts: this.store.facts ?? [],
+      customPlaybooks,
+      sourceVersion: 'frameMuse-v8',
+    });
+  }
+
+  async importPortableBundle(rawJson: string): Promise<{
+    result: SkillBundleMergeResult;
+    playbooksToSave: PortablePlaybookEntry[];
+    snapshot: AgentMemorySnapshot;
+  }> {
+    await this.init();
+    const validated = parseAndValidateSkillBundle(rawJson);
+    if (!validated.ok || !validated.bundle) {
+      return {
+        result: {
+          ok: false,
+          importedSkills: 0,
+          upgradedSkills: 0,
+          skippedSkills: 0,
+          importedFacts: 0,
+          skippedFacts: 0,
+          importedPlaybooks: 0,
+          warnings: validated.warnings,
+          error: validated.error || 'Bundle tidak valid.',
+        },
+        playbooksToSave: [],
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const merged = mergeSkillBundleIntoLists({
+      existingSkills: this.store.skills,
+      existingFacts: this.store.facts ?? [],
+      bundle: validated.bundle,
+    });
+    this.store.skills = merged.skills;
+    this.store.facts = merged.facts;
+    await this.persistStore();
+
+    return {
+      result: {
+        ok: true,
+        importedSkills: merged.importedSkills,
+        upgradedSkills: merged.upgradedSkills,
+        skippedSkills: merged.skippedSkills,
+        importedFacts: merged.importedFacts,
+        skippedFacts: merged.skippedFacts,
+        importedPlaybooks: validated.bundle.customPlaybooks.length,
+        warnings: validated.warnings,
+      },
+      playbooksToSave: validated.bundle.customPlaybooks,
+      snapshot: this.getSnapshot(),
+    };
   }
 }

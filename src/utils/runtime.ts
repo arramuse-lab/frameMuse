@@ -418,7 +418,7 @@ export const DEFAULT_WEB_MEMORY_SNAPSHOT: AgentMemorySnapshot = {
   episodes: [],
   facts: [],
   anchors: [],
-  builtinSkillsCount: 19,
+  builtinSkillsCount: 21,
   totalRunsLearned: 0,
 };
 
@@ -590,4 +590,60 @@ export async function removeScheduledTask(id: string) {
 export async function triggerScheduledTaskNow(id: string) {
   if (!window.frameMuse?.runScheduledTaskNow) return { ok: false };
   return window.frameMuse.runScheduledTaskNow(id);
+}
+
+export async function runLiveAgentBenchmark() {
+  if (!window.frameMuse?.runAgentBenchmark) {
+    return null;
+  }
+  return window.frameMuse.runAgentBenchmark();
+}
+
+export async function exportSkillMacroBundle() {
+  if (!window.frameMuse?.exportAgentSkillBundle) {
+    return { ok: false, error: 'Hanya tersedia di aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.exportAgentSkillBundle();
+}
+
+export async function importSkillMacroBundle() {
+  if (!window.frameMuse?.importAgentSkillBundle) {
+    return { ok: false, error: 'Hanya tersedia di aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.importAgentSkillBundle();
+}
+
+export async function fetchAutomationRules() {
+  if (!window.frameMuse?.listAutomationRules) return [];
+  return window.frameMuse.listAutomationRules();
+}
+
+export async function createAutomationRule(payload: {
+  name: string;
+  triggerType: 'app_opened' | 'downloads_clutter' | 'high_memory_pressure' | 'repeated_workflow_detected' | 'error_pattern_detected';
+  triggerValue: string;
+  actionPrompt: string;
+  targetMode?: CursorAgentTargetMode;
+  autonomyMode?: 'suggest_first' | 'auto_safe_only';
+  cooldownMinutes?: number;
+}) {
+  if (!window.frameMuse?.addAutomationRule) {
+    return { ok: false, error: 'Hanya tersedia di aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.addAutomationRule(payload);
+}
+
+export async function setAutomationRuleEnabled(id: string, enabled: boolean) {
+  if (!window.frameMuse?.toggleAutomationRule) return { ok: false };
+  return window.frameMuse.toggleAutomationRule({ id, enabled });
+}
+
+export async function removeAutomationRule(id: string) {
+  if (!window.frameMuse?.deleteAutomationRule) return { ok: false };
+  return window.frameMuse.deleteAutomationRule(id);
+}
+
+export async function fetchProactiveInitiatives() {
+  if (!window.frameMuse?.scanProactiveInitiatives) return [];
+  return window.frameMuse.scanProactiveInitiatives();
 }

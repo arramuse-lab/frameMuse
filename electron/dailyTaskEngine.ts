@@ -20,8 +20,8 @@ const ARCHETYPE_RULES: ArchetypeRule[] = [
     domainLabel: 'CapCut Expert',
     executionMode: 'gui_first',
     recommendedApps: ['CapCut'],
-    matchedSkillIds: ['win-capcut-expert', 'win-multimedia-pro'],
-    patterns: [/\bcapcut\b/i, /\bauto[\s-]?caption/i, /\b(?:edit|potong|cut)\s+video\b.*\b(reels|tiktok|shorts|srt)\b/i],
+    matchedSkillIds: ['win-capcut-creative-template-mastery', 'win-capcut-expert', 'win-multimedia-pro'],
+    patterns: [/\bcapcut\b/i, /\btemplate\b.*\b(capcut|velocity|jedag|reels|tiktok)\b/i, /\b(optical\s+flow|beat\s+sync|jedag[\s-]?jedug|keyframe\s+graph)\b/i, /\bauto[\s-]?caption/i, /\b(?:edit|potong|cut)\s+video\b.*\b(reels|tiktok|shorts|srt)\b/i],
     goalPlan: [
       'Buka/fokuskan CapCut Desktop dan pastikan proyek & media sudah terbuka di timeline.',
       'Kunci track musik (A2) sebelum melakukan ripple cut (Q/W atau Ctrl+B) pada A-roll V1.',
@@ -429,6 +429,24 @@ export const DAILY_TASK_RECIPES: DailyTaskRecipe[] = [
     description: 'Terapkan Auto Layout 8pt grid, alignment, dan cek kontras WCAG di Figma',
     prompt:
       'Periksa frame aktif di Figma, terapkan Auto Layout dengan spacing grid 8pt yang rapi, dan audit hierarki tipografi serta kontras warnanya.',
+    recommendedTarget: 'window',
+  },
+  {
+    id: 'recipe-media-capcut-template-velocity',
+    category: 'multimedia',
+    label: 'Template CapCut 9:16 Velocity + Beat Sync',
+    description: 'Buat template CapCut kreatif 15-30 detik dengan Beat Sync, Keyframe Graphs Smooth, Speed Curve + Optical Flow, Motion Blur, dan Placeholder.',
+    prompt:
+      'Buka CapCut Desktop dan buat template kreatif 9:16 (durasi 15-30 detik): sinkronkan potongan klip (Split) dengan Beat Sync musik, terapkan Keyframe + kurva Graphs Smooth/Ease Out, tambahkan Velocity Speed Curve dengan Optical Flow, transisi 0,3-0,6 detik + SFX whoosh, koreksi Auto-Caption, dan siapkan Klip Placeholder.',
+    recommendedTarget: 'window',
+  },
+  {
+    id: 'recipe-media-capcut-template-cinematic',
+    category: 'multimedia',
+    label: 'Template CapCut Cinematic Masking & HSL',
+    description: 'Polish template Aesthetic Vlog / Cinematic dengan Masking Keyframe, Color Grading Adjust/HSL konsisten, dan Overlay.',
+    prompt:
+      'Pada proyek CapCut aktif, lakukan polish visual level mahir: buat transisi kustom memakai Mask ber-keyframe & Motion Blur, satukan nuansa warna seluruh klip lewat Adjust (Contrast, Saturation, HSL, Vignette), periksa ejaan Auto-Caption, dan siapkan Export 1080p/60fps.',
     recommendedTarget: 'window',
   },
   {
