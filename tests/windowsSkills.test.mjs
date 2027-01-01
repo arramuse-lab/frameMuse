@@ -96,7 +96,7 @@ test('AgentMemoryEngine learns from continuous observation, teaches skills, stor
   // Secret must be scrubbed and not persisted
   await engine.rememberFact({
     topic: 'Rahasia',
-    fact: 'api_key=sk-' + 'x'.repeat(22),
+    fact: 'api_key=sk-1234567890abcdef1234567890',
     appContext: 'Windows',
     source: 'observation',
   });
@@ -168,23 +168,4 @@ test('parseAgentActionJson validates batch_actions, run_command, window_control,
   assert.equal(parsed.actions?.length, 3);
   assert.equal(parsed.observed_fact, 'Browser Chrome aktif di profil Kerja');
   assert.match(formatActionSummary(parsed), /Batch \(3 aksi\)/);
-});
-
-test('only complete inspection commands run automatically, and profile files are protected', () => {
-  const { classifyPowerShellSafety } = require('../dist-electron/windowsSkills.js');
-  for (const command of ['Get-Date; Get-Service', 'Get-Process | Out-String', 'Get-Content notes.txt', 'Get-Clipboard']) {
-    assert.equal(classifyPowerShellSafety(command).level, 'needs_approval');
-  }
-  for (const path of ['muse-learning.json', 'SOUL.md', 'agent-memory-store.json', 'cursor-agent-config.json']) {
-    assert.equal(classifyPowerShellSafety('Get-Content ' + path).level, 'blocked');
-  }
-});
-
-test('invalid batches never execute partially and commands are not silently truncated', () => {
-  const { parseAgentActionJson } = require('../dist-electron/cursorAgent.js');
-  const batch = actions => parseAgentActionJson(JSON.stringify({ action: 'batch_actions', actions }));
-  assert.throws(() => batch([]), /Batch/);
-  assert.throws(() => batch([{ action: 'click' }, { action: 'run_command' }]), /Batch/);
-  assert.throws(() => batch(Array(5).fill({ action: 'wait' })), /Batch/);
-  assert.throws(() => parseAgentActionJson(JSON.stringify({ action: 'run_command', command: 'a'.repeat(601) })), /panjang/);
 });

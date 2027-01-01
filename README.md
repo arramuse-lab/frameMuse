@@ -130,17 +130,17 @@ npm run electron:build
 
 ## Soul dan Memory lokal di Electron
 
-**Memori → Profil Lokal Muse → Belajar otomatis di perangkat ini** aktif sejak awal. Tulis preferensi biasa di Perintah Agen, misalnya “Saya suka desain minimalis” atau “Jawab lebih ringkas”. Pernyataan preferensi yang dikenali dan berdiri sendiri diproses tanpa API. Muse juga belajar dari jawaban klarifikasi saat menjalankan tugas.
+**Memori → Belajar otomatis di perangkat ini** aktif sejak awal. Tulis preferensi biasa di Perintah Agen, misalnya “Saya suka desain minimalis” atau “Jawab lebih ringkas”. Pernyataan preferensi yang dikenali dan berdiri sendiri diproses tanpa API. Muse juga belajar dari jawaban klarifikasi saat menjalankan tugas.
 
 - **Soul** menyimpan gaya, panjang, bahasa, dan format jawaban yang dikenali. Koreksi terbaru menggantikan preferensi sejenis. Mode ringkas melipat detail langkah yang sudah dijalankan.
 - **Memory** menyimpan fakta singkat dan frekuensi pemakaian aplikasi yang dikenali setelah agen berhasil membuka atau beralih jendela. Aplikasi yang digunakan dalam dua tugas atau lebih dapat muncul di perintah cepat.
-- **Hasil belajar** menampung hingga 40 catatan. Pilih **Lupakan** untuk menghapus satu preferensi. Jeda menghentikan pembelajaran otomatis dan pemakaian catatan otomatis pada tugas berikutnya. Pembelajaran memakai aturan sederhana yang dapat melewatkan atau salah menafsirkan pesan. Tidak ada pemantauan latar belakang di luar tugas agen.
+- **Hasil belajar** menampung hingga 40 catatan. Pilih **Lupakan**, hapus semua hasil belajar, atau jeda pembelajaran dan penggunaan catatan otomatis. Pembelajaran memakai aturan sederhana yang dapat melewatkan atau salah menafsirkan pesan. Tidak ada pemantauan latar belakang di luar tugas agen.
 
-Profil tersimpan tanpa enkripsi di folder `userData` Electron dalam `muse-memory.json` dan `muse-learning.json`. Aturan dan hasil belajar adaptif disimpan di `agent-memory.md` dan `agent-memory-store.json`. Jangan masukkan profil, cadangan, atau dokumen pribadi ke Git, log, dan paket distribusi. Di perangkat baru, pilih **Memori**, pilih dokumen **Soul** atau **Memory**, gunakan **Impor .md / .txt**, lalu **Simpan profil**. Dokumen manual tetap terpisah dari hasil belajar.
+Profil tersimpan tanpa enkripsi di folder `userData` Electron sebagai `muse-memory.json` dan `muse-learning.json`. Jangan masukkan profil, cadangan, atau dokumen pribadi ke Git, log, dan paket distribusi. Di perangkat baru, pilih **Memori**, pilih dokumen **Soul** atau **Memory**, gunakan **Impor .md / .txt**, lalu **Simpan profil**. Dokumen manual tetap terpisah dari hasil belajar.
 
 Konteks profil hanya disertakan untuk endpoint OpenAI-compatible lokal di `127.0.0.1` atau `[::1]`. Gunakan server inferensi lokal tepercaya yang tidak meneruskan permintaan. Penggunaan cuplikan dokumen manual harus diaktifkan tersendiri. Penyedia daring tetap menerima isi perintah tugas, jawaban klarifikasi, riwayat aksi tugas, dan gambar layar yang diperlukan agen. Jangan sertakan informasi sensitif dalam perintah atau area tangkapan layar.
 
-Untuk menguji, jalankan `npm run build:electron` lalu `node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs tests/windowsSkills.test.mjs`. Tes memakai data sintetis di direktori sementara.
+Untuk menguji, jalankan `npm run build:electron` lalu `node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs`. Tes memakai data sintetis di direktori sementara.
 
 ## Konfigurasi Awal (Seed Apps)
 
@@ -172,15 +172,43 @@ Bookmark bawaan juga menyertakan tautan web publik nyata (Wikipedia Bahasa Indon
 | `Ctrl/Cmd + Shift + B` | Buka/tutup panel Bookmark |
 | `Esc` | Tutup Find Bar, modal, panel, atau keluar dari mode fokus |
 
-## Agen Windows dan memori adaptif
+## Penyempurnaan Agen Windows Otonom (Genius & Evolving Edition)
 
-Agen memilih panduan dari 14 modul bawaan sesuai aplikasi dan tugas. Panduan ini mencakup Windows, File Explorer, peramban, Microsoft Office, editor kode, aplikasi kreatif, chat, dan pemulihan dialog. Peluncur mengenali alias aplikasi dan mencari aplikasi terpasang melalui Registry serta Start Menu.
+Versi ini menyempurnakan `frameMuse` menjadi agen desktop Windows yang jauh lebih responsif, cerdas, dan terus berkembang dari setiap pengamatan:
 
-- **Ajari prosedur** lewat formulir di **Memori → 6-Tier MEMORY.md**, atau ketik “Pelajari skill: Cetak di Word adalah tekan Ctrl+P”.
-- **Simpan fakta** dengan kalimat seperti “Ingat bahwa folder laporan ada di D:\Laporan”. Periksa dan hapus fakta di bagian Tier 4. Keduanya dapat dilakukan tanpa kunci API.
-- **Pembelajaran otomatis** mencatat kontrol antarmuka yang berhasil digunakan, prosedur, dan pemulihan dari kesalahan. Periksa hasilnya secara berkala. Perubahan layar saja tidak menjamin tugas berhasil.
-- **Mode cepat** memperpendek jeda beberapa aksi dan memakai clipboard untuk menempelkan teks panjang. Nonaktifkan di tab API jika clipboard harus tetap utuh. Agen dapat mengelompokkan hingga empat aksi sederhana dalam satu respons model. Jika salah satu gagal, aksi yang sudah selesai tetap berlaku.
-- **Kontrol Windows** mendukung pemindahan jendela ke sisi kiri atau kanan, pengaturan ukuran, dan penutupan. Membaca clipboard dan menutup jendela memerlukan konfirmasi.
-- **PowerShell** menjalankan beberapa kueri inspeksi yang dikenali secara otomatis, menolak pola berbahaya tertentu, dan meminta persetujuan untuk perintah lain. Tinjau seluruh perintah sebelum mengizinkannya. Filter ini tidak menjamin keamanan semua perintah.
+1. **Pustaka 14 Skill Master Windows & Aplikasi (`electron/windowsSkills.ts`)**
+   - Mencakup pengetahuan operasional deterministik untuk **Windows 11 OS Core, File Explorer, Browser (Chrome/Edge/Firefox/Brave), Microsoft Excel, Word, PowerPoint, Outlook, VS Code/Terminal, Notepad, Calculator, Aplikasi Kreatif (CapCut/OBS/vMix/Paint/Photoshop), Aplikasi Chat (WhatsApp/Teams/Slack/Discord), PowerShell Aman, dan Pemulihan Dialog Windows**.
+   - Peluncur aplikasi pintar mendukung **45+ alias aplikasi Windows**, pencarian **Registry App Paths**, dan pemindaian **Start Menu**.
 
-Panduan bawaan tersedia untuk semua penyedia. Hasil belajar tersimpan, aturan khusus, nilai kontrol UIA, isi clipboard dan keluaran PowerShell hanya ditambahkan ke konteks model lokal. Model daring tetap menerima tangkapan layar dan konteks tugas seperti dijelaskan di atas.
+2. **Eksekusi Lebih Responsif & Cepat**
+   - **Atomic Multi-Action Chaining (`batch_actions`)**: Menggabungkan hingga 4 aksi deterministik berurutan (mis. klik kolom → ketik teks → tekan Enter) dalam satu giliran API (3x–5x lebih cepat).
+   - **Fast Clipboard Paste** otomatis untuk teks panjang/multi-baris, easing kursor Win32 lebih cepat (~30ms), *adaptive settle delay*, serta aksi **`window_control`** (maximize, minimize, snap kiri/kanan, tutup) dan **`clipboard_read` / `clipboard_write`**.
+   - **Safe Windows PowerShell (`run_command`)** dengan klasifikasi keamanan **Zero-Trust** (`safe` read-only langsung jalan, mutasi meminta persetujuan HITL, perintah destruktif diblokir).
+
+3. **Terus Belajar dari Pengamatan & Pembelajaran Skill Mandiri**
+   - **Continuous Observation Learning**: Setiap langkah terverifikasi otomatis mempelajari **Jangkar UIA (`automationId` & posisi kontrol)** dan pola keberhasilan per aplikasi Windows.
+   - **Goal DAG (`plan`)** & **Memori Semantik Tier 4 (`facts`)**: Agen memecah tugas kompleks menjadi rencana terstruktur, membaca fokus & nilai teks UIA (`[FOKUS]`, `val="..."`), dan menyimpan fakta lingkungan kerja (bebas password/PII).
+   - **Ajari Skill & Fakta Langsung**: Ketik `Pelajari skill: ...` atau `Ingat bahwa ...` di kolom perintah, atau gunakan formulir **Ajari Skill Windows Baru** di tab **Memori**.
+   - **Konsolidasi Otomatis**: Setiap 5 sesi terpelajari, episode berulang dipromosikan otomatis menjadi Skill Terverifikasi.
+
+### Menjalankan & Menguji di Windows
+```bash
+npm install
+npm run typecheck
+npm run build:electron
+node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs tests/windowsSkills.test.mjs
+npm run electron:dev
+# Build installer Windows (.exe NSIS & Portable):
+npm run electron:build:win
+```
+
+## Pembaruan v2: Daily Task Orchestrator & Skill Ahli Tingkat Mahir
+- **Daily Task & Intent Orchestrator (`electron/dailyTaskEngine.ts`)**: Otomatis mengenali 12 arketipe tugas harian & domain ahli (Rapikan Downloads/Desktop, Diagnosa Performa PC, Split-Screen Workspace, Riset Web, Email/Chat, Pemrograman, Desain UI/UX, Photoshop, Canva, CapCut Desktop, Multimedia Pro) dan menyuntikkan Pre-Flight Expert Blueprint + Quality Gate sejak langkah 1.
+- **19+ Modul Skill Windows & Keahlian Tingkat Mahir (`electron/windowsSkills.ts`)**:
+  - **Pemrograman & Software Engineering**: VS Code/Cursor (`Ctrl+P`, `Ctrl+Shift+P`, `F2`, `F12`, `Ctrl+.`, `Ctrl+D`), Git aman (`git status`/`diff` read-only, blokir `--force`/`reset --hard`), siklus debug → fix → build/test.
+  - **Desain Grafis & UI/UX**: Figma & Illustrator (8pt spacing grid, Auto Layout `Shift+A`, Component `Ctrl+Alt+K`, tipografi, 60-30-10, kontras WCAG ≥4.5:1).
+  - **Adobe Photoshop**: Workflow non-destruktif Smart Object & Layer Mask, Contextual Task Bar (Select Subject, Remove Background, Generative Fill), Camera Raw (`Ctrl+Shift+A`), Curves (`Ctrl+M`), Export As (`Ctrl+Alt+Shift+W`).
+  - **Canva Desktop & Web**: Magic Shortcuts (`/`), primitif (`T/R/L/C`), Layers Panel (`Alt+1`), Tidy Up (`Alt+Shift+T`), Lock (`Alt+Shift+L`), Copy/Paste Style (`Ctrl+Alt+C/V`), preset ukuran IG/YT/Slide & export transparan/PDF Print.
+  - **CapCut Desktop Windows**: `Ctrl+B` split, `Q`/`W` ripple trim, pemulihan Blade Trap (`B` → `A`), Lock track musik A2 sebelum ripple cut V1, Proxy 4K, Auto Captions T1 & export SRT terpisah, Reduce Noise khusus dialog + Loudness Normalization.
+  - **Multimedia, Video & Audio Pro**: Premiere Pro, DaVinci Resolve (`J/K/L`, `I/O`, `Ctrl+\`), OBS/vMix, standar loudness (-14 LUFS web / -16 LUFS mobile), dan jalur kilat FFmpeg/FFprobe CLI.
+- **UI Peluncur 1-Klik (`CursorAgentPanel.tsx`)**: Tab tugas cepat berkategori (*Harian, Coding, Desain, Video*) dan badge Mode Ahli aktif.

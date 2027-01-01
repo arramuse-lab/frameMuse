@@ -8,6 +8,7 @@ import type {
   DesktopAppLaunchConfig,
   DesktopAppSessionInfo,
   DesktopWindowAction,
+  DailyTaskRecipe,
   DesktopWindowInfo,
   DownloadAction,
   InstalledExtensionInfo,
@@ -305,6 +306,7 @@ export const DEFAULT_WEB_AGENT_CONFIG: CursorAgentConfigPublic = {
   requireApproval: false,
   keepHostVisible: false,
   fastMode: true,
+  shareProfileWithCloud: false,
 };
 
 export const DEFAULT_WEB_AGENT_STATE: CursorAgentStateSnapshot = {
@@ -412,7 +414,7 @@ export const DEFAULT_WEB_MEMORY_SNAPSHOT: AgentMemorySnapshot = {
   episodes: [],
   facts: [],
   anchors: [],
-  builtinSkillsCount: 14,
+  builtinSkillsCount: 19,
   totalRunsLearned: 0,
 };
 
@@ -526,4 +528,11 @@ export async function saveAgentSemanticFact(payload: {
     return { ok: false, error: 'Memerlukan aplikasi desktop Electron.' };
   }
   return window.frameMuse.rememberAgentFact(payload);
+}
+
+export async function fetchDailyTaskRecipes(): Promise<DailyTaskRecipe[]> {
+  if (!window.frameMuse?.listDailyTaskRecipes) {
+    return [];
+  }
+  return window.frameMuse.listDailyTaskRecipes();
 }

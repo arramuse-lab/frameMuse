@@ -1189,6 +1189,28 @@ while ($true) {
                     'microsoft store' = 'ms-windows-store:'
                     'clock' = 'ms-clock:'
                     'calendar' = 'outlookcal:'
+                    'canva' = 'Canva.exe'
+                    'photoshop' = 'Photoshop.exe'
+                    'adobe photoshop' = 'Photoshop.exe'
+                    'illustrator' = 'Illustrator.exe'
+                    'adobe illustrator' = 'Illustrator.exe'
+                    'premiere' = 'Adobe Premiere Pro.exe'
+                    'premiere pro' = 'Adobe Premiere Pro.exe'
+                    'after effects' = 'AfterFX.exe'
+                    'lightroom' = 'Lightroom.exe'
+                    'capcut' = 'CapCut.exe'
+                    'capcut desktop' = 'CapCut.exe'
+                    'figma' = 'Figma.exe'
+                    'davinci' = 'Resolve.exe'
+                    'davinci resolve' = 'Resolve.exe'
+                    'resolve' = 'Resolve.exe'
+                    'blender' = 'blender.exe'
+                    'audacity' = 'Audacity.exe'
+                    'cursor' = 'Cursor.exe'
+                    'windsurf' = 'Windsurf.exe'
+                    'postman' = 'Postman.exe'
+                    'docker' = 'Docker Desktop.exe'
+                    'vmix' = 'vMix64.exe'
                 }
                 $lower = $target.ToLowerInvariant()
                 $resolved = $target
@@ -2230,10 +2252,10 @@ export class DesktopController {
       };
     }
     try {
-      const wrapped = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); ${command}`;
+      const wrapped = `[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); ${command}`;
       const { stdout, stderr } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', wrapped],
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', wrapped],
         {
           timeout: Math.max(1500, Math.min(15000, timeoutMs)),
           maxBuffer: 512 * 1024,

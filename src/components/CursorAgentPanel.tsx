@@ -28,6 +28,7 @@ import type {
   CursorAgentConfigPublic,
   CursorAgentProvider,
   CursorAgentTargetMode,
+  DailyTaskRecipe,
   DesktopWindowInfo,
   LearningChange,
   MuseLearning,
@@ -41,6 +42,7 @@ import {
   fetchAgentMemorySnapshot,
   fetchCursorAgentConfig,
   fetchCursorAgentState,
+  fetchDailyTaskRecipes,
   fetchOpenDesktopWindows,
   isElectronRuntime,
   launchCursorAgentRun,
@@ -97,6 +99,8 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   );
 
   const [subTab, setSubTab] = useState<'run' | 'memory' | 'config'>('run');
+  const [recipeCategory, setRecipeCategory] = useState<'daily' | 'coding' | 'design' | 'multimedia'>('daily');
+  const [dailyRecipes, setDailyRecipes] = useState<DailyTaskRecipe[]>([]);
   const [memoryView, setMemoryView] = useState<'adaptive' | 'profile'>('adaptive');
   const [config, setConfig] = useState<CursorAgentConfigPublic>(DEFAULT_WEB_AGENT_CONFIG);
   const [memorySnapshot, setMemorySnapshot] = useState<AgentMemorySnapshot>(
@@ -160,7 +164,6 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [teachIntent, setTeachIntent] = useState('');
   const [teachSteps, setTeachSteps] = useState('');
   const [teachingSkill, setTeachingSkill] = useState(false);
-  const [fastMode, setFastMode] = useState(true);
   const [requireApproval, setRequireApproval] = useState(false);
   const [keepHostVisible, setKeepHostVisible] = useState(false);
   const [showKey, setShowKey] = useState(false);
@@ -195,6 +198,9 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     .sort((a, b) => b.uses! - a.uses!).slice(0, 2).map(l => 'Buka ' + l.text + '.');
 
   const hydrateConfig = async () => {
+    void fetchDailyTaskRecipes().then((list) => {
+      if (Array.isArray(list) && list.length > 0) setDailyRecipes(list);
+    });
     const cfg = await fetchCursorAgentConfig();
     setConfig(cfg);
     setProvider(cfg.provider);
@@ -205,7 +211,6 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     setMaxSteps(cfg.maxSteps);
     setStepDelayMs(cfg.stepDelayMs);
     setRequireApproval(cfg.requireApproval);
-    setFastMode(cfg.fastMode !== false);
     setKeepHostVisible(cfg.keepHostVisible);
   };
 
@@ -345,7 +350,6 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       customModel: customModel.trim() || 'qwen2.5vl:7b',
       maxSteps,
       stepDelayMs,
-      fastMode,
       requireApproval,
       keepHostVisible,
     });
@@ -415,12 +419,11 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       pushToast('Agen Kursor desktop hanya berjalan di aplikasi Electron Windows frameMuse.', 'warning');
       return;
     }
-    const note = finalPrompt.match(/^(\/ingat|\/soul|mulai sekarang)(?:\s+|$)([\s\S]*)/i);
+    const note = finalPrompt.match(/^(\/ingat|\/soul|ingat bahwa|mulai sekarang)(?:\s+|$)([\s\S]*)/i);
     if (note) {
       if (saving) return;
       const key = /soul|mulai sekarang/i.test(note[1]) ? 'soul' : 'memory';
       setField(key);
-      setMemoryView('profile');
       setSubTab('memory');
       try {
         if (profile && profile !== savedProfile.current) {
@@ -462,7 +465,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     } else if (!res.runId) {
       setPrompt('');
       await refreshLearning();
-      pushToast('Tersimpan di perangkat ini. Lihat tab Memori.', 'success');
+      pushToast('Preferensi tersimpan di perangkat ini. Lihat tab Memori.', 'success');
     }
   };
 
@@ -646,7 +649,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               </label>
               <p className="leading-relaxed text-[var(--fg-secondary)]">
                 Muse mengenali preferensi dari pesan, jawaban klarifikasi, dan aplikasi yang digunakan agen.
-                Profil menampung 40 catatan. Jeda juga menghentikan pembelajaran otomatis dan pemakaian hasil belajar adaptif.
+                Maksimal 40 catatan. Jeda untuk menghentikan pencatatan dan pemakaian hasil belajar.
               </p>
               <details>
                 <summary className="cursor-pointer font-medium">Hasil belajar ({learning.lessons.length})</summary>
@@ -814,7 +817,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                       ? 'Agen meminta klarifikasi / konfirmasi'
                       : 'Konfirmasi Aksi Agen'}
                   </div>
-                  <p className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                  <p className="mt-0.5 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
                     {agentState.pendingQuestion || agentState.pendingSummary}
                   </p>
                   {agentState.pendingAction?.thought && agentState.status === 'waiting-approval' ? (
@@ -872,20 +875,66 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                   </p>
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
-                    Contoh Perintah Cepat
-                  </span>
-                  {[...favorites, ...QUICK_PROMPTS].slice(0, 3).map((sample) => (
-                    <button
-                      key={sample}
-                      type="button"
-                      onClick={() => setPrompt(sample)}
-                      className="fm-transition rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-left text-[11.5px] leading-[1.45] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]"
-                    >
-                      {sample}
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
+                      Tugas Harian &amp; Mode Ahli (1-Klik)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          { id: 'daily', label: 'Harian' },
+                          { id: 'coding', label: 'Coding' },
+                          { id: 'design', label: 'Desain' },
+                          { id: 'multimedia', label: 'Video' },
+                        ] as const
+                      ).map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setRecipeCategory(cat.id)}
+                          className={`rounded-[6px] px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                            recipeCategory === cat.id
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                              : 'bg-[var(--bg-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {dailyRecipes.filter((r) => r.category === recipeCategory).length > 0
+                    ? dailyRecipes
+                        .filter((r) => r.category === recipeCategory)
+                        .map((recipe) => (
+                          <button
+                            key={recipe.id}
+                            type="button"
+                            onClick={() => {
+                              setPrompt(recipe.prompt);
+                              setTargetMode(recipe.recommendedTarget);
+                            }}
+                            className="fm-transition flex flex-col gap-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-left hover:border-[var(--accent)]"
+                          >
+                            <span className="text-[11.5px] font-semibold text-[var(--fg-primary)]">
+                              {recipe.label}
+                            </span>
+                            <span className="text-[10.5px] leading-[1.4] text-[var(--fg-muted)]">
+                              {recipe.description}
+                            </span>
+                          </button>
+                        ))
+                    : [...favorites, ...QUICK_PROMPTS].slice(0, 3).map((sample) => (
+                        <button
+                          key={sample}
+                          type="button"
+                          onClick={() => setPrompt(sample)}
+                          className="fm-transition rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-left text-[11.5px] leading-[1.45] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]"
+                        >
+                          {sample}
+                        </button>
+                      ))}
                 </div>
               </div>
             ) : (
@@ -921,6 +970,11 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                         {(agentState.activeMemoryHintsCount ?? 0) > 0 ? (
                           <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
                             Memori: {agentState.activeMemoryHintsCount}
+                          </span>
+                        ) : null}
+                        {agentState.activeArchetype ? (
+                          <span className="rounded bg-purple-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-purple-600 dark:text-purple-400">
+                            Mode: {agentState.activeArchetype}
                           </span>
                         ) : null}
                         {(agentState.activeSkills?.length ?? 0) > 0 ? (
@@ -1685,12 +1739,6 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                 />
               </div>
             </div>
-
-            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
-              <input type="checkbox" checked={fastMode} onChange={e => setFastMode(e.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 accent-[var(--accent)]" />
-              <span>Mode cepat untuk jeda aksi dan tempel teks panjang melalui clipboard</span>
-            </label>
 
             <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
               <input

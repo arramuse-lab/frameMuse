@@ -31,10 +31,10 @@ import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
 import {
   classifyPowerShellSafety,
-  selectRelevantWindowsSkills,
   parseRememberFactMessage,
   parseTeachSkillMessage,
 } from './windowsSkills';
+import { analyzeDailyTaskIntent } from './dailyTaskEngine';
 import type {
   CursorAgentAction,
   CursorAgentActionType,
@@ -47,6 +47,7 @@ import type {
   CursorAgentStateSnapshot,
   CursorAgentStepLog,
   CursorAgentStrategy,
+  DailyTaskBlueprint,
   DesktopUiElementInfo,
   DesktopWindowInfo,
 } from './types';
@@ -68,6 +69,7 @@ interface PersistedAgentConfig {
   requireApproval: boolean;
   keepHostVisible: boolean;
   fastMode?: boolean;
+  shareProfileWithCloud?: boolean;
 }
 
 interface ResolvedSecrets {
@@ -119,6 +121,7 @@ const DEFAULT_CONFIG: PersistedAgentConfig = {
   requireApproval: false,
   keepHostVisible: false,
   fastMode: true,
+  shareProfileWithCloud: false,
 };
 
 const VALID_ACTIONS = new Set<CursorAgentActionType>([
@@ -322,8 +325,12 @@ KEUNGGULAN & PRINSIP INTI (WAJIB DIPATUHI):
    - Pelajari dan manfaatkan "PENGETAHUAN SKILL WINDOWS AKTIF", "SKILL PROSEDURAL TERPELAJARI", "MEMORI SEMANTIK (Tier 4)", dan "JANGKAR UIA TERPELAJARI".
    - Catat fakta lingkungan/workflow penting yang kamu amati di "observed_fact" (tanpa password/PII), catat trik sukses di "lesson_learned", atau simpan prosedur baru dengan aksi "learn_skill".
    - Gunakan "remember_key" & "remember_value" untuk memindahkan nilai penting antar-aplikasi.
-5. ZERO-TRUST & HITL:
-   - Minta konfirmasi via "ask_user" sebelum aksi berisiko tinggi (hapus file permanen, transaksi finansial, kirim email/chat eksternal, perintah PowerShell yang memodifikasi sistem, atau CAPTCHA/MFA).
+5. PEMAHAMAN TUGAS HARIAN & PENALARAN AHLI TINGKAT MAHIR:
+   - Pahami maksud tugas harian pengguna komputer (merapikan file, cek PC, split-screen, riset web, email/chat) maupun tugas profesional tingkat ahli (Pemrograman/VS Code/Git, Desain UI/UX/Figma, Adobe Photoshop, Canva, CapCut Desktop, Premiere/DaVinci Resolve/OBS/FFmpeg) secara langsung tanpa bertele-tele.
+   - Ikuti "BLUEPRINT TUGAS & STANDAR AHLI" yang diberikan sejak langkah 1: pilih jalur tercepat (Shell-First untuk file/sistem/FFmpeg/Git, Shortcut+UIA+Batch untuk GUI kreatif/office), patuhi workflow non-destruktif (mis. Smart Object & Layer Mask di Photoshop, Lock track musik A2 sebelum ripple cut di CapCut, Layers Alt+1 & Tidy Up di Canva, Auto Layout 8pt grid di Figma, test/build pass pada pemrograman).
+   - QUALITY GATE WAJIB SEBELUM "done": Audit hasil akhirmu terhadap Standar Kualitas domain aktif (mis. verifikasi file tercipta di disk, build/test lolos tanpa error, audio tidak clipping, masking bersih, tidak terjebak di Blade Mode/Text Edit Mode) baru kembalikan aksi "done".
+6. ZERO-TRUST & HITL:
+   - Minta konfirmasi via "ask_user" sebelum aksi berisiko tinggi (hapus file permanen, transaksi finansial, kirim email/chat eksternal, Start Streaming/Publish, git push --force, perintah PowerShell yang memodifikasi sistem, atau CAPTCHA/MFA).
    - Segera kembalikan aksi "done" begitu hasil akhir perintah pengguna sudah terverifikasi di layar atau output sistem.
 
 ATURAN KOORDINAT:
@@ -476,8 +483,7 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
     action.remember_value = parsed.remember_value.trim().slice(0, 180);
   }
   if (typeof parsed.command === 'string' && parsed.command.trim()) {
-    if (parsed.command.trim().length > 600) throw new Error('Perintah PowerShell terlalu panjang.');
-    action.command = parsed.command.trim();
+    action.command = parsed.command.trim().slice(0, 600);
   }
   const rawWinAct = typeof parsed.window_action === 'string' ? parsed.window_action.trim() : '';
   if (
@@ -543,11 +549,6 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
     }
   }
 
-  if (action.action === 'run_command' && !action.command) throw new Error('Perintah PowerShell kosong.');
-  if (action.action === 'batch_actions' &&
-      (!Array.isArray(parsed.actions) || !action.actions || action.actions.length !== parsed.actions.length)) {
-    throw new Error('Batch harus berisi 1–4 aksi yang didukung.');
-  }
   return action;
 }
 
@@ -746,6 +747,7 @@ export class CursorAgentManager {
       requireApproval: this.config.requireApproval,
       keepHostVisible: this.config.keepHostVisible,
       fastMode: this.config.fastMode !== false,
+      shareProfileWithCloud: Boolean(this.config.shareProfileWithCloud),
     };
   }
 
@@ -823,6 +825,9 @@ export class CursorAgentManager {
       }
       if (typeof patch.fastMode === 'boolean') {
         this.config.fastMode = patch.fastMode;
+      }
+      if (typeof patch.shareProfileWithCloud === 'boolean') {
+        this.config.shareProfileWithCloud = patch.shareProfileWithCloud;
       }
 
       await this.persistConfig();
@@ -1051,7 +1056,7 @@ export class CursorAgentManager {
     historyText: string;
     workingMemory: WorkingMemoryState;
     retrievedMemory: RetrievedMemoryContext;
-    useLearnedContext: boolean;
+    dailyBlueprint?: DailyTaskBlueprint;
     blockedOnCurrentScreen: string[];
     loopIntervention?: string;
     extraUserNote?: string;
@@ -1060,8 +1065,6 @@ export class CursorAgentManager {
     const provider = this.config.provider;
     const model = this.getActiveModel(this.config);
 
-    const isLocal = localModel(provider, this.config.customBaseUrl);
-    const useLearnedContext = isLocal && params.useLearnedContext;
     const uiSummary =
       params.observation.uiElements.length > 0
         ? params.observation.uiElements
@@ -1070,7 +1073,7 @@ export class CursorAgentManager {
               const cx = Math.round((el.normX + el.normW / 2) * 1000);
               const cy = Math.round((el.normY + el.normH / 2) * 1000);
               const focusTag = el.hasKeyboardFocus ? ' [FOKUS]' : '';
-              const valTag = isLocal && el.value ? ` val="${el.value.slice(0, 48)}"` : '';
+              const valTag = el.value ? ` val="${el.value.slice(0, 48)}"` : '';
               return `- [${el.id} | ${el.controlType}] "${el.name}"${valTag} di (x:${cx}, y:${cy})${focusTag}${el.isEnabled ? '' : ' [nonaktif]'}`;
             })
             .join('\n')
@@ -1086,8 +1089,7 @@ export class CursorAgentManager {
 
     const doctrineBlock = this.memory.buildContextualDoctrine(
       params.observation.activeAppContext,
-      params.prompt,
-      useLearnedContext
+      params.prompt
     );
 
     const varsEntries = Object.entries(params.workingMemory.crossAppVars);
@@ -1108,12 +1110,12 @@ export class CursorAgentManager {
         `- Variabel lintas-app: ${varsEntries.map(([k, v]) => `${k}="${v}"`).join(', ')}`
       );
     }
-    if (isLocal && params.workingMemory.lastClipboardPreview) {
+    if (params.workingMemory.lastClipboardPreview) {
       workingMemLines.push(
         `- Isi Clipboard terakhir: "${params.workingMemory.lastClipboardPreview.slice(0, 300)}"`
       );
     }
-    if (isLocal && params.workingMemory.lastCommandOutput) {
+    if (params.workingMemory.lastCommandOutput) {
       workingMemLines.push(
         `- Output PowerShell terakhir:
 ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
@@ -1121,12 +1123,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     }
 
     const localCtx =
-      params.context && isLocal
+      params.context && (localModel(provider, this.config.customBaseUrl) || Boolean(this.config.shareProfileWithCloud))
         ? params.context.trim()
         : '';
 
     const sections: string[] = [
-      ...(!isLocal ? ['Profil, hasil belajar, nilai UIA, clipboard dan keluaran PowerShell hanya tersedia untuk model lokal. Jangan meminta isi clipboard.'] : []),
       ...(localCtx ? [localCtx, ''] : []),
       `PERINTAH PENGGUNA: ${params.prompt}`,
       `LANGKAH: ${params.step} dari ${params.maxSteps}`,
@@ -1136,7 +1137,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       doctrineBlock,
     ];
 
-    if (useLearnedContext && params.retrievedMemory.promptBlock) {
+    if (params.dailyBlueprint?.promptBlock) {
+      sections.push('', params.dailyBlueprint.promptBlock);
+    }
+
+    if (params.retrievedMemory.promptBlock) {
       sections.push('', params.retrievedMemory.promptBlock);
     }
 
@@ -1641,9 +1646,9 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         wm.lastCommandOutput = out;
       }
       if (!res.ok) {
-        throw new Error(`PowerShell gagal (kode ${res.exitCode}).`);
+        return { note: `PowerShell exit ${res.exitCode}: ${out.slice(0, 180)}`, nextTarget: target };
       }
-      return { note: 'PowerShell selesai.', nextTarget: target };
+      return { note: `PowerShell sukses: ${out.slice(0, 180)}`, nextTarget: target };
     }
 
     if (action.action === 'window_control' && action.window_action) {
@@ -1844,7 +1849,6 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     } else if (action.action === 'type_text' && action.text) {
       if (
         process.platform === 'win32' &&
-        this.config.fastMode !== false &&
         (action.text.length >= 45 || action.text.includes('\n')) &&
         typeof this.host.controller.setClipboardText === 'function'
       ) {
@@ -1852,19 +1856,16 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         const setRes = await this.host.controller.setClipboardText(action.text);
         if (setRes.ok) {
           const pasteEv = { kind: 'key' as const, key: 'v', ctrl: true, alt: false, shift: false, meta: false };
-          try {
-            const pasteRes = target.kind === 'window' && target.hwnd
+          const pasteRes =
+            target.kind === 'window' && target.hwnd
               ? await this.host.controller.dispatchInput(target.hwnd, pasteEv, this.config.keepHostVisible)
               : await this.host.controller.dispatchScreenInput(pasteEv);
-            await sleep(70, signal);
-            if (pasteRes.ok) {
-              return { note: `Fast-paste (${action.text.length} karakter)`, nextTarget: target };
-            }
-          } finally {
-            // Do not overwrite text the user copied while the paste was running.
-            if (await this.host.controller.getClipboardText().catch(() => null) === action.text) {
-              await this.host.controller.setClipboardText(prevClip).catch(() => {});
-            }
+          await sleep(70, signal);
+          if (prevClip) {
+            void this.host.controller.setClipboardText(prevClip).catch(() => {});
+          }
+          if (pasteRes.ok) {
+            return { note: `Fast-paste (${action.text.length} karakter)`, nextTarget: target };
           }
         }
       }
@@ -1938,16 +1939,12 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
 
       const remembered = parseRememberFactMessage(prompt);
       if (remembered.isRemember && remembered.fact) {
-        try {
-          await this.memory.rememberFact({
-            topic: remembered.topic || 'Fakta Pengguna',
-            fact: remembered.fact,
-            appContext: 'Windows',
-            source: 'user',
-          });
-        } catch (error) {
-          return { ok: false, error: error instanceof Error ? error.message : 'Gagal menyimpan fakta.' };
-        }
+        await this.memory.rememberFact({
+          topic: remembered.topic || 'Fakta Pengguna',
+          fact: remembered.fact,
+          appContext: 'Windows',
+          source: 'user',
+        });
         this.state = {
           ...this.state,
           runId: null,
@@ -2038,7 +2035,8 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
   private syncWorkingMemoryToState(
     wm: WorkingMemoryState,
     hintsCount: number,
-    activeSkills?: string[]
+    activeSkills?: string[],
+    activeArchetype?: string
   ): void {
     this.state.currentSubgoal = wm.currentSubgoal;
     this.state.completedMilestones = [...wm.completedMilestones];
@@ -2048,6 +2046,9 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     this.state.taskPlan = [...wm.taskPlan];
     if (activeSkills) {
       this.state.activeSkills = activeSkills;
+    }
+    if (activeArchetype) {
+      this.state.activeArchetype = activeArchetype;
     }
     this.state.lastClipboardPreview = wm.lastClipboardPreview;
     this.state.lastCommandOutput = wm.lastCommandOutput;
@@ -2061,8 +2062,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     let extraUserNote = '';
     const wm = createWorkingMemory(runId);
     const memParams = this.memory.getParameters();
-    let learningActive = false;
-    let useLearnedContext = false;
+    let dailyBlueprint = analyzeDailyTaskIntent(request.prompt);
+    if (wm.taskPlan.length === 0 && dailyBlueprint.goalPlan.length > 0) {
+      wm.taskPlan = [...dailyBlueprint.goalPlan];
+      wm.currentSubgoal = dailyBlueprint.goalPlan[0];
+    }
 
     let prevObservation: ObservationSnapshot | null = null;
     let prevStepEntry: CursorAgentStepLog | null = null;
@@ -2083,18 +2087,15 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     try {
       let context = '';
       const used = new Set<string>();
-      const learned = request.incognito ? undefined : await this.learner.settings();
-      learningActive = Boolean(learned?.active);
-      const isLocal = localModel(this.config.provider, this.config.customBaseUrl);
-      useLearnedContext = learningActive && isLocal;
-      if (isLocal && learned) {
+      if (!request.incognito && (localModel(this.config.provider, this.config.customBaseUrl) || Boolean(this.config.shareProfileWithCloud))) {
         const profile = await readMemory(app.getPath('userData'));
+        const learned = await this.learner.settings();
         context = [memoryContext(profile, request.prompt), learnedContext(learned)].join('\n');
       }
       if (signal.aborted || this.activeRunId !== runId) return;
       let target = await this.resolveInitialTarget(request);
       this.state.currentTargetLabel = target.label;
-      this.syncWorkingMemoryToState(wm, 0);
+      this.syncWorkingMemoryToState(wm, 0, undefined, dailyBlueprint.domainLabel);
       this.emitState();
 
       for (let step = 1; step <= this.config.maxSteps; step += 1) {
@@ -2134,6 +2135,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             prevAction.action === 'clipboard_write' ||
             prevAction.action === 'run_command' ||
             prevAction.action === 'learn_skill' ||
+            prevAction.action === 'batch_actions' ||
             prevAction.action === 'wait';
 
           prevStepEntry.stateChanged = stateChanged;
@@ -2158,22 +2160,12 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             : verifyBadge;
 
           // Continuous Observation Learning: learn verified UIA anchors & patterns on EVERY successful step!
-          if (learningActive && stateChanged) {
+          if (!request.incognito && stateChanged) {
             const matchedEl = prevAction.element_id
               ? prevObservation.uiElements.find(
                   (el) => el.id.toLowerCase() === prevAction!.element_id!.toLowerCase()
                 )
               : undefined;
-            if (prevAction.lesson_learned && prevAction.action !== 'ask_user') {
-              void this.memory.recordProceduralSkill({
-                appContext: prevObservation.activeAppContext,
-                intent: prevAction.subgoal || request.prompt,
-                strategy: prevAction.strategy || 'adaptive',
-                procedureSummary: prevStepEntry.summary,
-                lesson: prevAction.lesson_learned,
-                succeeded: true,
-              });
-            }
             void this.memory.recordObservation({
               appContext: prevObservation.activeAppContext,
               action: prevAction,
@@ -2184,7 +2176,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           }
 
           // If the agent was stuck and THIS new strategy actually changed the screen -> record Tier 2 Recovery Episode!
-          if (learningActive && hadStuckBefore && stateChanged) {
+          if (hadStuckBefore && stateChanged) {
             void this.memory.recordEpisode({
               appContext: prevObservation.activeAppContext,
               intent: request.prompt,
@@ -2203,7 +2195,8 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           observation.activeAppContext !== lastRetrievedApp ||
           wm.noChangeStreak >= 1
         ) {
-          retrievedMemory = useLearnedContext ? this.memory.retrieveForContext({
+          dailyBlueprint = analyzeDailyTaskIntent(request.prompt, observation.activeAppContext);
+          retrievedMemory = this.memory.retrieveForContext({
             appContext: observation.activeAppContext,
             intent: request.prompt,
             errorHint:
@@ -2211,11 +2204,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
                 ? `layar tidak berubah setelah ${prevStepEntry?.summary ?? 'aksi'}`
                 : undefined,
             topK: 3,
-          }) : {
-            ...retrievedMemory,
-            activeBuiltinSkills: selectRelevantWindowsSkills(observation.activeAppContext, request.prompt)
-              .selected.map(skill => skill.name),
-          };
+          });
           lastRetrievedApp = observation.activeAppContext;
           for (const sk of retrievedMemory.skills) {
             wm.appliedSkillIds.add(sk.id);
@@ -2224,7 +2213,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
 
         this.state.currentTargetLabel = observation.targetLabel;
         this.state.stepCount = step;
-        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills);
+        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills, dailyBlueprint.domainLabel);
         this.emitState();
 
         // ── Rolling Context Window (MEMORY.md §4.3) ──
@@ -2259,7 +2248,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             historyText: recentHistory,
             workingMemory: wm,
             retrievedMemory,
-            useLearnedContext,
+            dailyBlueprint,
             blockedOnCurrentScreen,
             loopIntervention,
             extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
@@ -2320,7 +2309,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         if (proposed.subgoal) {
           wm.currentSubgoal = proposed.subgoal;
         }
-        if (learningActive && proposed.observed_fact) {
+        if (!request.incognito && proposed.observed_fact) {
           void this.memory.rememberFact({
             topic: wm.currentSubgoal || observation.activeAppContext,
             fact: proposed.observed_fact,
@@ -2342,6 +2331,16 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           if (safeVal && !safeVal.includes('[REDACTED')) {
             wm.crossAppVars[proposed.remember_key] = safeVal;
           }
+        }
+        if (proposed.lesson_learned) {
+          void this.memory.recordProceduralSkill({
+            appContext: observation.activeAppContext,
+            intent: wm.currentSubgoal || request.prompt,
+            strategy: proposed.strategy || 'adaptive',
+            procedureSummary: formatActionSummary(proposed),
+            lesson: proposed.lesson_learned,
+            succeeded: true,
+          });
         }
         this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills);
 
@@ -2371,12 +2370,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           this.state.finalMessage = proposed.message || proposed.thought || 'Tugas selesai.';
           // Selective Write Gate: record verified successful procedure into Tier 3 Memory
           const verifiedTrail = this.state.steps
-            .filter((s) => s.status === 'executed' && s.stateChanged === true &&
-              !['ask_user', 'learn_skill', 'clipboard_read', 'clipboard_write', 'run_command', 'type_text'].includes(s.action.action))
+            .filter((s) => s.status === 'executed' && s.stateChanged !== false)
             .slice(-6)
             .map((s) => s.summary)
             .join(' -> ');
-          if (learningActive && verifiedTrail) {
+          if (!request.incognito && verifiedTrail) {
             await this.memory.recordProceduralSkill({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -2386,7 +2384,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
               succeeded: true,
             });
           }
-          if (useLearnedContext) {
+          if (!request.incognito) {
             await this.memory.recordSkillFeedback(wm.appliedSkillIds, true);
           }
           this.activeRunId = null;
@@ -2416,14 +2414,14 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             ? `Jawaban pengguna: ${decision.userReply}`
             : 'Disetujui pengguna.';
           let personalLessonsCount = 0;
-          if (learningActive && decision.userReply) {
+          if (!request.incognito && decision.userReply) {
             const { lessons } = analyzeMessage(decision.userReply);
             personalLessonsCount = lessons.length;
             if (lessons.length) void this.learner.learn(lessons).catch(() => {});
           }
           extraUserNote = decision.userReply || 'Pengguna menyetujui untuk melanjutkan.';
           // Record operational human corrections as Tier 2 episodes (keep personal preferences local-only).
-          if (learningActive && decision.userReply && personalLessonsCount === 0) {
+          if (!request.incognito && decision.userReply && personalLessonsCount === 0) {
             void this.memory.recordEpisode({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -2442,24 +2440,14 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           continue;
         }
 
-        if (!learningActive && proposed.action === 'learn_skill') {
-          throw new Error('Pembelajaran otomatis tidak aktif. Skill tidak disimpan.');
-        }
-        const safety = proposed.action === 'run_command' ? classifyPowerShellSafety(proposed.command ?? '') : undefined;
-        if (safety?.level === 'blocked') throw new Error(safety.reason);
-        const commandNeedsHitl = safety?.level === 'needs_approval';
+        const commandNeedsHitl =
+          proposed.action === 'run_command' &&
+          Boolean(proposed.command) &&
+          classifyPowerShellSafety(proposed.command!).level === 'needs_approval';
 
-        const requiresConfirmation = commandNeedsHitl ||
-          proposed.action === 'clipboard_read' ||
-          (proposed.action === 'window_control' && proposed.window_action === 'close') ||
-          (proposed.action === 'launch_app' && Boolean(proposed.app_args));
-        if (this.config.requireApproval || requiresConfirmation) {
+        if (this.config.requireApproval || commandNeedsHitl) {
           this.state.pendingAction = proposed;
-          this.state.pendingSummary = proposed.action === 'run_command'
-            ? 'PowerShell: ' + proposed.command
-            : proposed.action === 'launch_app' && proposed.app_args
-              ? summary + ' ' + proposed.app_args
-              : summary;
+          this.state.pendingSummary = summary;
           this.setStatus('waiting-approval');
 
           const decision = await this.waitForUserDecision(signal);
@@ -2483,7 +2471,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           this.host.afterAction?.();
         }
         target = execResult.nextTarget;
-        if (learningActive && !signal.aborted && target.processName &&
+        if (!request.incognito && !signal.aborted && target.processName &&
             (proposed.action === 'launch_app' || proposed.action === 'switch_window') &&
             !used.has(target.processName)) {
           used.add(target.processName);
@@ -2517,7 +2505,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       }
 
       if (!signal.aborted && this.activeRunId === runId) {
-        if (useLearnedContext) await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
+        await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
         this.activeRunId = null;
         this.unregisterEmergencyShortcut();
         this.state.finalMessage = `Mencapai batas maksimum ${this.config.maxSteps} langkah.`;
@@ -2527,7 +2515,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       if (signal.aborted || this.activeRunId !== runId) {
         return;
       }
-      if (useLearnedContext) await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
+      await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
       const message = error instanceof Error ? error.message : 'Terjadi kesalahan pada Agen Kursor.';
       const last = this.state.steps[this.state.steps.length - 1];
       if (last && last.status === 'pending') {

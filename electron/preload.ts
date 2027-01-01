@@ -129,6 +129,7 @@ const bridge: FrameMuseBridge = {
   rememberAgentFact: (payload: { topic: string; fact: string; appContext?: string }) =>
     ipcRenderer.invoke('fm:agent-memory-remember-fact', payload),
   listWindowsSkills: () => ipcRenderer.invoke('fm:agent-windows-skills'),
+  listDailyTaskRecipes: () => ipcRenderer.invoke('fm:agent-daily-recipes'),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>

@@ -344,6 +344,7 @@ export interface FrameMuseBridge {
     appContext?: string;
   }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
   listWindowsSkills: () => Promise<WindowsSkillDefinition[]>;
+  listDailyTaskRecipes: () => Promise<DailyTaskRecipe[]>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -486,6 +487,7 @@ export interface CursorAgentConfigPublic {
   requireApproval: boolean;
   keepHostVisible: boolean;
   fastMode?: boolean;
+  shareProfileWithCloud?: boolean;
 }
 
 export interface CursorAgentConfigUpdate {
@@ -505,6 +507,7 @@ export interface CursorAgentConfigUpdate {
   requireApproval?: boolean;
   keepHostVisible?: boolean;
   fastMode?: boolean;
+  shareProfileWithCloud?: boolean;
 }
 
 export interface CursorAgentStepLog {
@@ -564,6 +567,7 @@ export interface CursorAgentStateSnapshot {
   activeMemoryHintsCount?: number;
   taskPlan?: string[];
   activeSkills?: string[];
+  activeArchetype?: string;
   lastClipboardPreview?: string;
   lastCommandOutput?: string;
 }
@@ -642,13 +646,64 @@ export interface AgentObservedAnchor {
 export interface WindowsSkillDefinition {
   id: string;
   name: string;
-  category: 'os' | 'browser' | 'office' | 'communication' | 'dev' | 'utility' | 'creative' | 'automation' | 'recovery';
+  category:
+    | 'os'
+    | 'browser'
+    | 'office'
+    | 'communication'
+    | 'dev'
+    | 'utility'
+    | 'creative'
+    | 'design'
+    | 'multimedia'
+    | 'daily'
+    | 'automation'
+    | 'recovery';
+  skillTier?: 'core' | 'expert';
   appPatterns: string[];
   intentKeywords: string[];
   shortcuts: string[];
   procedure: string[];
   pitfalls: string[];
+  qualityChecks?: string[];
+  deterministicCommands?: string[];
   source: 'builtin' | 'learned';
+}
+
+export type DailyTaskArchetype =
+  | 'daily_file_organization'
+  | 'daily_pc_diagnostics'
+  | 'daily_workspace_setup'
+  | 'daily_web_research'
+  | 'daily_communication'
+  | 'expert_programming'
+  | 'expert_uiux_design'
+  | 'expert_photoshop'
+  | 'expert_canva'
+  | 'expert_capcut'
+  | 'expert_multimedia_pro'
+  | 'daily_general_assistant';
+
+export interface DailyTaskBlueprint {
+  archetype: DailyTaskArchetype;
+  title: string;
+  domainLabel: string;
+  executionMode: 'shell_first' | 'gui_first' | 'hybrid';
+  recommendedApps: string[];
+  goalPlan: string[];
+  qualityRubric: string[];
+  riskCheckpoints: string[];
+  matchedSkillIds: string[];
+  promptBlock: string;
+}
+
+export interface DailyTaskRecipe {
+  id: string;
+  category: 'daily' | 'coding' | 'design' | 'multimedia';
+  label: string;
+  description: string;
+  prompt: string;
+  recommendedTarget: CursorAgentTargetMode;
 }
 
 export interface AgentMemorySnapshot {
