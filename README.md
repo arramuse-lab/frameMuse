@@ -130,17 +130,17 @@ npm run electron:build
 
 ## Soul dan Memory lokal di Electron
 
-**Memori → Belajar otomatis di perangkat ini** aktif sejak awal. Tulis preferensi biasa di Perintah Agen, misalnya “Saya suka desain minimalis” atau “Jawab lebih ringkas”. Pernyataan preferensi yang dikenali dan berdiri sendiri diproses tanpa API. Muse juga belajar dari jawaban klarifikasi saat menjalankan tugas.
+**Memori → Profil Lokal Muse → Belajar otomatis di perangkat ini** aktif sejak awal. Tulis preferensi biasa di Perintah Agen, misalnya “Saya suka desain minimalis” atau “Jawab lebih ringkas”. Pernyataan preferensi yang dikenali dan berdiri sendiri diproses tanpa API. Muse juga belajar dari jawaban klarifikasi saat menjalankan tugas.
 
 - **Soul** menyimpan gaya, panjang, bahasa, dan format jawaban yang dikenali. Koreksi terbaru menggantikan preferensi sejenis. Mode ringkas melipat detail langkah yang sudah dijalankan.
 - **Memory** menyimpan fakta singkat dan frekuensi pemakaian aplikasi yang dikenali setelah agen berhasil membuka atau beralih jendela. Aplikasi yang digunakan dalam dua tugas atau lebih dapat muncul di perintah cepat.
-- **Hasil belajar** menampung hingga 40 catatan. Pilih **Lupakan**, hapus semua hasil belajar, atau jeda pembelajaran dan penggunaan catatan otomatis. Pembelajaran memakai aturan sederhana yang dapat melewatkan atau salah menafsirkan pesan. Tidak ada pemantauan latar belakang di luar tugas agen.
+- **Hasil belajar** menampung hingga 40 catatan. Pilih **Lupakan** untuk menghapus satu preferensi. Jeda menghentikan pembelajaran otomatis dan pemakaian catatan otomatis pada tugas berikutnya. Pembelajaran memakai aturan sederhana yang dapat melewatkan atau salah menafsirkan pesan. Tidak ada pemantauan latar belakang di luar tugas agen.
 
-Profil tersimpan tanpa enkripsi di folder `userData` Electron sebagai `muse-memory.json` dan `muse-learning.json`. Jangan masukkan profil, cadangan, atau dokumen pribadi ke Git, log, dan paket distribusi. Di perangkat baru, pilih **Memori**, pilih dokumen **Soul** atau **Memory**, gunakan **Impor .md / .txt**, lalu **Simpan profil**. Dokumen manual tetap terpisah dari hasil belajar.
+Profil tersimpan tanpa enkripsi di folder `userData` Electron dalam `muse-memory.json` dan `muse-learning.json`. Aturan dan hasil belajar adaptif disimpan di `agent-memory.md` dan `agent-memory-store.json`. Jangan masukkan profil, cadangan, atau dokumen pribadi ke Git, log, dan paket distribusi. Di perangkat baru, pilih **Memori**, pilih dokumen **Soul** atau **Memory**, gunakan **Impor .md / .txt**, lalu **Simpan profil**. Dokumen manual tetap terpisah dari hasil belajar.
 
 Konteks profil hanya disertakan untuk endpoint OpenAI-compatible lokal di `127.0.0.1` atau `[::1]`. Gunakan server inferensi lokal tepercaya yang tidak meneruskan permintaan. Penggunaan cuplikan dokumen manual harus diaktifkan tersendiri. Penyedia daring tetap menerima isi perintah tugas, jawaban klarifikasi, riwayat aksi tugas, dan gambar layar yang diperlukan agen. Jangan sertakan informasi sensitif dalam perintah atau area tangkapan layar.
 
-Untuk menguji, jalankan `npm run build:electron` lalu `node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs`. Tes memakai data sintetis di direktori sementara.
+Untuk menguji, jalankan `npm run build:electron` lalu `node --test tests/museAgent.test.mjs tests/museLearning.test.mjs tests/museMemory.test.mjs tests/windowsSkills.test.mjs`. Tes memakai data sintetis di direktori sementara.
 
 ## Konfigurasi Awal (Seed Apps)
 
@@ -171,3 +171,16 @@ Bookmark bawaan juga menyertakan tautan web publik nyata (Wikipedia Bahasa Indon
 | `Ctrl/Cmd + J` | Buka/tutup panel Unduhan |
 | `Ctrl/Cmd + Shift + B` | Buka/tutup panel Bookmark |
 | `Esc` | Tutup Find Bar, modal, panel, atau keluar dari mode fokus |
+
+## Agen Windows dan memori adaptif
+
+Agen memilih panduan dari 14 modul bawaan sesuai aplikasi dan tugas. Panduan ini mencakup Windows, File Explorer, peramban, Microsoft Office, editor kode, aplikasi kreatif, chat, dan pemulihan dialog. Peluncur mengenali alias aplikasi dan mencari aplikasi terpasang melalui Registry serta Start Menu.
+
+- **Ajari prosedur** lewat formulir di **Memori → 6-Tier MEMORY.md**, atau ketik “Pelajari skill: Cetak di Word adalah tekan Ctrl+P”.
+- **Simpan fakta** dengan kalimat seperti “Ingat bahwa folder laporan ada di D:\Laporan”. Periksa dan hapus fakta di bagian Tier 4. Keduanya dapat dilakukan tanpa kunci API.
+- **Pembelajaran otomatis** mencatat kontrol antarmuka yang berhasil digunakan, prosedur, dan pemulihan dari kesalahan. Periksa hasilnya secara berkala. Perubahan layar saja tidak menjamin tugas berhasil.
+- **Mode cepat** memperpendek jeda beberapa aksi dan memakai clipboard untuk menempelkan teks panjang. Nonaktifkan di tab API jika clipboard harus tetap utuh. Agen dapat mengelompokkan hingga empat aksi sederhana dalam satu respons model. Jika salah satu gagal, aksi yang sudah selesai tetap berlaku.
+- **Kontrol Windows** mendukung pemindahan jendela ke sisi kiri atau kanan, pengaturan ukuran, dan penutupan. Membaca clipboard dan menutup jendela memerlukan konfirmasi.
+- **PowerShell** menjalankan beberapa kueri inspeksi yang dikenali secara otomatis, menolak pola berbahaya tertentu, dan meminta persetujuan untuk perintah lain. Tinjau seluruh perintah sebelum mengizinkannya. Filter ini tidak menjamin keamanan semua perintah.
+
+Panduan bawaan tersedia untuk semua penyedia. Hasil belajar tersimpan, aturan khusus, nilai kontrol UIA, isi clipboard dan keluaran PowerShell hanya ditambahkan ke konteks model lokal. Model daring tetap menerima tangkapan layar dan konteks tugas seperti dijelaskan di atas.

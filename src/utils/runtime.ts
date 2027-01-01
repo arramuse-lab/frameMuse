@@ -300,10 +300,11 @@ export const DEFAULT_WEB_AGENT_CONFIG: CursorAgentConfigPublic = {
   hasGeminiKey: false,
   hasOpenaiKey: false,
   hasCustomKey: false,
-  maxSteps: 15,
-  stepDelayMs: 750,
+  maxSteps: 25,
+  stepDelayMs: 250,
   requireApproval: false,
   keepHostVisible: false,
+  fastMode: true,
 };
 
 export const DEFAULT_WEB_AGENT_STATE: CursorAgentStateSnapshot = {
@@ -409,6 +410,9 @@ export const DEFAULT_WEB_MEMORY_SNAPSHOT: AgentMemorySnapshot = {
   memoryMarkdown: '',
   skills: [],
   episodes: [],
+  facts: [],
+  anchors: [],
+  builtinSkillsCount: 14,
   totalRunsLearned: 0,
 };
 
@@ -440,7 +444,7 @@ export async function restoreDefaultAgentMemoryMarkdown(): Promise<{
 }
 
 export async function removeAgentMemoryItem(payload: {
-  kind: 'skill' | 'episode';
+  kind: 'skill' | 'episode' | 'fact';
   id: string;
 }): Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }> {
   if (!window.frameMuse) {
@@ -499,4 +503,27 @@ export function formatRelativeTime(timestamp: number): string {
     month: 'short',
     year: diffHr > 24 * 300 ? 'numeric' : undefined,
   });
+}
+
+export async function teachNewAgentSkill(payload: {
+  appContext: string;
+  intent: string;
+  procedureSummary: string;
+  lesson?: string;
+}): Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.teachAgentSkill(payload);
+}
+
+export async function saveAgentSemanticFact(payload: {
+  topic: string;
+  fact: string;
+  appContext?: string;
+}): Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }> {
+  if (!window.frameMuse) {
+    return { ok: false, error: 'Memerlukan aplikasi desktop Electron.' };
+  }
+  return window.frameMuse.rememberAgentFact(payload);
 }

@@ -50,6 +50,7 @@ import {
   runAgentMemoryConsolidation,
   runWindowControl,
   sendCursorAgentApproval,
+  teachNewAgentSkill,
   testCursorAgentProvider,
   updateAgentMemoryMarkdown,
   updateCursorAgentConfig,
@@ -153,8 +154,13 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [customBaseUrl, setCustomBaseUrl] = useState('http://127.0.0.1:11434/v1');
   const [customApiKey, setCustomApiKey] = useState('');
   const [customModel, setCustomModel] = useState('qwen2.5vl:7b');
-  const [maxSteps, setMaxSteps] = useState(15);
-  const [stepDelayMs, setStepDelayMs] = useState(750);
+  const [maxSteps, setMaxSteps] = useState(25);
+  const [stepDelayMs, setStepDelayMs] = useState(250);
+  const [teachApp, setTeachApp] = useState('Windows');
+  const [teachIntent, setTeachIntent] = useState('');
+  const [teachSteps, setTeachSteps] = useState('');
+  const [teachingSkill, setTeachingSkill] = useState(false);
+  const [fastMode, setFastMode] = useState(true);
   const [requireApproval, setRequireApproval] = useState(false);
   const [keepHostVisible, setKeepHostVisible] = useState(false);
   const [showKey, setShowKey] = useState(false);
@@ -199,6 +205,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     setMaxSteps(cfg.maxSteps);
     setStepDelayMs(cfg.stepDelayMs);
     setRequireApproval(cfg.requireApproval);
+    setFastMode(cfg.fastMode !== false);
     setKeepHostVisible(cfg.keepHostVisible);
   };
 
@@ -257,7 +264,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     }
   };
 
-  const handleDeleteMemoryItem = async (kind: 'skill' | 'episode', id: string) => {
+  const handleDeleteMemoryItem = async (kind: 'skill' | 'episode' | 'fact', id: string) => {
     const res = await removeAgentMemoryItem({ kind, id });
     if (res.ok && res.snapshot) {
       setMemorySnapshot(res.snapshot);
@@ -274,6 +281,31 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
         `Konsolidasi selesai: ${res.promoted} skill dipromosikan, ${res.decayed} skill usang ditandai.`,
         'success'
       );
+    }
+  };
+
+  const handleTeachSkill = async () => {
+    if (!teachIntent.trim() || !teachSteps.trim()) {
+      pushToast('Isi nama skill dan langkah prosedurnya terlebih dahulu.', 'warning');
+      return;
+    }
+    setTeachingSkill(true);
+    try {
+      const res = await teachNewAgentSkill({
+        appContext: teachApp.trim() || 'Windows',
+        intent: teachIntent.trim(),
+        procedureSummary: teachSteps.trim(),
+      });
+      if (res.ok && res.snapshot) {
+        setMemorySnapshot(res.snapshot);
+        setTeachIntent('');
+        setTeachSteps('');
+        pushToast('Skill Windows baru berhasil dipelajari & disimpan!', 'success');
+      } else {
+        pushToast(res.error ?? 'Gagal menyimpan skill baru.', 'error');
+      }
+    } finally {
+      setTeachingSkill(false);
     }
   };
 
@@ -313,6 +345,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       customModel: customModel.trim() || 'qwen2.5vl:7b',
       maxSteps,
       stepDelayMs,
+      fastMode,
       requireApproval,
       keepHostVisible,
     });
@@ -382,11 +415,12 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       pushToast('Agen Kursor desktop hanya berjalan di aplikasi Electron Windows frameMuse.', 'warning');
       return;
     }
-    const note = finalPrompt.match(/^(\/ingat|\/soul|ingat bahwa|mulai sekarang)(?:\s+|$)([\s\S]*)/i);
+    const note = finalPrompt.match(/^(\/ingat|\/soul|mulai sekarang)(?:\s+|$)([\s\S]*)/i);
     if (note) {
       if (saving) return;
       const key = /soul|mulai sekarang/i.test(note[1]) ? 'soul' : 'memory';
       setField(key);
+      setMemoryView('profile');
       setSubTab('memory');
       try {
         if (profile && profile !== savedProfile.current) {
@@ -428,7 +462,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     } else if (!res.runId) {
       setPrompt('');
       await refreshLearning();
-      pushToast('Preferensi tersimpan di perangkat ini. Lihat tab Memori.', 'success');
+      pushToast('Tersimpan di perangkat ini. Lihat tab Memori.', 'success');
     }
   };
 
@@ -612,7 +646,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               </label>
               <p className="leading-relaxed text-[var(--fg-secondary)]">
                 Muse mengenali preferensi dari pesan, jawaban klarifikasi, dan aplikasi yang digunakan agen.
-                Maksimal 40 catatan. Jeda untuk menghentikan pencatatan dan pemakaian hasil belajar.
+                Profil menampung 40 catatan. Jeda juga menghentikan pembelajaran otomatis dan pemakaian hasil belajar adaptif.
               </p>
               <details>
                 <summary className="cursor-pointer font-medium">Hasil belajar ({learning.lessons.length})</summary>
@@ -780,7 +814,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                       ? 'Agen meminta klarifikasi / konfirmasi'
                       : 'Konfirmasi Aksi Agen'}
                   </div>
-                  <p className="mt-0.5 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                  <p className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
                     {agentState.pendingQuestion || agentState.pendingSummary}
                   </p>
                   {agentState.pendingAction?.thought && agentState.status === 'waiting-approval' ? (
@@ -889,12 +923,29 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                             Memori: {agentState.activeMemoryHintsCount}
                           </span>
                         ) : null}
+                        {(agentState.activeSkills?.length ?? 0) > 0 ? (
+                          <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-600 dark:text-blue-400">
+                            Skill: {agentState.activeSkills!.slice(0, 2).join(', ')}
+                          </span>
+                        ) : null}
                         {(agentState.loopGuardWarnings ?? 0) > 0 ? (
                           <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
                             <ShieldCheck className="h-2.5 w-2.5" />
                             Loop Guard: {agentState.loopGuardWarnings}x
                           </span>
                         ) : null}
+                      </div>
+                    ) : null}
+                    {(agentState.taskPlan?.length ?? 0) > 0 ? (
+                      <div className="mt-1 flex flex-col gap-0.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px] text-[var(--fg-secondary)]">
+                        <span className="font-semibold uppercase tracking-[0.04em] text-[9.5px] text-[var(--fg-muted)]">
+                          Rencana Tugas (Goal DAG)
+                        </span>
+                        {agentState.taskPlan!.map((planStep, idx) => (
+                          <div key={idx} className="truncate font-mono text-[10px]">
+                            {idx + 1}. {planStep}
+                          </div>
+                        ))}
                       </div>
                     ) : null}
                   </div>
@@ -1097,7 +1148,13 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                 Delta Visual: ≥{memorySnapshot.parameters.visualChangeThresholdPct}%
               </div>
               <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
-                Promosi Skill: ≥{memorySnapshot.parameters.skillPromotionSuccesses}x sukses
+                Skill Master Win: {memorySnapshot.builtinSkillsCount ?? 14} modul
+              </div>
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                Fakta Tier 4: {memorySnapshot.facts?.length ?? 0} tersimpan
+              </div>
+              <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1">
+                Jangkar UIA: {memorySnapshot.anchors?.length ?? 0} kontrol
               </div>
             </div>
             <div className="mt-2.5 flex items-center gap-1.5">
@@ -1127,6 +1184,82 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               </button>
             </div>
           </section>
+
+          {/* Ajari Skill Windows Baru */}
+          <section className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+            <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-primary)]">
+              Ajari Skill Windows Baru
+            </h3>
+            <p className="mt-0.5 text-[10.5px] text-[var(--fg-muted)]">
+              Atau ketik langsung di prompt: <code className="font-mono">Pelajari skill: ...</code> / <code className="font-mono">Ingat bahwa ...</code>
+            </p>
+            <div className="mt-2 flex flex-col gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
+                <input
+                  type="text"
+                  value={teachApp}
+                  onChange={(e) => setTeachApp(e.target.value)}
+                  placeholder="Aplikasi (mis. Excel)"
+                  className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={teachIntent}
+                  onChange={(e) => setTeachIntent(e.target.value)}
+                  placeholder="Nama skill (mis. Export PDF)"
+                  className="col-span-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+              <input
+                type="text"
+                value={teachSteps}
+                onChange={(e) => setTeachSteps(e.target.value)}
+                placeholder="Prosedur (mis. Tekan Ctrl+P -> pilih Microsoft Print to PDF -> Enter)"
+                className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={teachingSkill}
+                onClick={() => void handleTeachSkill()}
+                className="fm-transition inline-flex items-center justify-center gap-1.5 rounded-[7px] bg-[var(--accent)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>Simpan Skill Baru</span>
+              </button>
+            </div>
+          </section>
+
+          {/* Tier 4: Learned Semantic Facts */}
+          {(memorySnapshot.facts?.length ?? 0) > 0 ? (
+            <section className="flex flex-col gap-2">
+              <h3 className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                Tier 4 · Fakta &amp; Memori Lingkungan ({memorySnapshot.facts!.length})
+              </h3>
+              <div className="flex flex-col gap-1.5">
+                {memorySnapshot.facts!.slice(0, 10).map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex items-start justify-between gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono text-[10px] text-[var(--accent)]">
+                        {f.topic} · {f.appContext} ({f.source})
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--fg-primary)]">{f.fact}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteMemoryItem('fact', f.id)}
+                      aria-label="Hapus fakta"
+                      className="text-[var(--fg-muted)] hover:text-red-500"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
 
           {/* Tier 3: Learned Procedural Skills */}
           <section className="flex flex-col gap-2">
@@ -1552,6 +1685,12 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                 />
               </div>
             </div>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+              <input type="checkbox" checked={fastMode} onChange={e => setFastMode(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 accent-[var(--accent)]" />
+              <span>Mode cepat untuk jeda aksi dan tempel teks panjang melalui clipboard</span>
+            </label>
 
             <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
               <input

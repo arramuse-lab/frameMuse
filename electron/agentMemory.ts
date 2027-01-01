@@ -4,12 +4,16 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_AGENT_MEMORY_MD } from './defaultMemory';
+import { BUILTIN_WINDOWS_SKILLS, selectRelevantWindowsSkills } from './windowsSkills';
 import type {
   AgentMemoryEpisode,
+  AgentMemoryFact,
   AgentMemoryParameters,
   AgentMemorySkill,
   AgentMemorySnapshot,
+  AgentObservedAnchor,
   CursorAgentAction,
+  DesktopUiElementInfo,
 } from './types';
 
 const DEFAULT_PARAMETERS: AgentMemoryParameters = {
@@ -29,6 +33,8 @@ interface PersistedMemoryStore {
   version: number;
   skills: AgentMemorySkill[];
   episodes: AgentMemoryEpisode[];
+  facts: AgentMemoryFact[];
+  anchors: AgentObservedAnchor[];
   totalRunsLearned: number;
   lastConsolidatedAt?: number;
 }
@@ -47,6 +53,9 @@ export interface VisualDiffResult {
 export interface RetrievedMemoryContext {
   skills: Array<AgentMemorySkill & { score: number }>;
   episodes: Array<AgentMemoryEpisode & { score: number }>;
+  facts: Array<AgentMemoryFact & { score: number }>;
+  anchors: AgentObservedAnchor[];
+  activeBuiltinSkills: string[];
   degradedWarnings: string[];
   promptBlock: string;
   totalHints: number;
@@ -54,9 +63,12 @@ export interface RetrievedMemoryContext {
 
 export interface WorkingMemoryState {
   taskId: string;
+  taskPlan: string[];
   currentSubgoal: string;
   completedMilestones: string[];
   crossAppVars: Record<string, string>;
+  lastClipboardPreview?: string;
+  lastCommandOutput?: string;
   loopGuardWarnings: number;
   noChangeStreak: number;
   strategyFailureCount: number;
@@ -329,6 +341,7 @@ export function computeMemoryRetrievalScore(params: {
 export function createWorkingMemory(taskId: string): WorkingMemoryState {
   return {
     taskId,
+    taskPlan: [],
     currentSubgoal: 'Analisis layar & pecah tugas menjadi langkah terukur',
     completedMilestones: [],
     crossAppVars: {},
@@ -479,9 +492,11 @@ export class AgentMemoryEngine {
   private memoryMarkdown = DEFAULT_AGENT_MEMORY_MD;
   private parameters: AgentMemoryParameters = parseMemoryMarkdownParameters(DEFAULT_AGENT_MEMORY_MD);
   private store: PersistedMemoryStore = {
-    version: 1,
+    version: 2,
     skills: [],
     episodes: [],
+    facts: [],
+    anchors: [],
     totalRunsLearned: 0,
   };
 
@@ -503,12 +518,12 @@ export class AgentMemoryEngine {
     try {
       if (existsSync(mdPath)) {
         const rawMd = await fs.readFile(mdPath, 'utf8');
-        if (rawMd.trim().length > 40) {
+        if (rawMd.trim().length >= 20) {
           this.memoryMarkdown = rawMd;
         }
       } else {
         await fs.mkdir(path.dirname(mdPath), { recursive: true });
-        await fs.writeFile(mdPath, DEFAULT_AGENT_MEMORY_MD, 'utf8');
+        await fs.writeFile(mdPath, DEFAULT_AGENT_MEMORY_MD, { mode: 0o600 });
       }
     } catch {
       this.memoryMarkdown = DEFAULT_AGENT_MEMORY_MD;
@@ -521,27 +536,34 @@ export class AgentMemoryEngine {
         const raw = await fs.readFile(storePath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<PersistedMemoryStore>;
         this.store = {
-          version: 1,
+          version: 2,
           skills: Array.isArray(parsed.skills) ? parsed.skills : [],
           episodes: Array.isArray(parsed.episodes) ? parsed.episodes : [],
+          facts: Array.isArray(parsed.facts) ? parsed.facts : [],
+          anchors: Array.isArray(parsed.anchors) ? parsed.anchors : [],
           totalRunsLearned:
             typeof parsed.totalRunsLearned === 'number' ? parsed.totalRunsLearned : 0,
           lastConsolidatedAt: parsed.lastConsolidatedAt,
         };
       }
     } catch {
-      this.store = { version: 1, skills: [], episodes: [], totalRunsLearned: 0 };
+      this.store = { version: 2, skills: [], episodes: [], facts: [], anchors: [], totalRunsLearned: 0 };
     }
   }
 
-  private async persistStore(): Promise<void> {
+  // Several observation and feedback events may complete in the same step.
+  private writes: Promise<void> = Promise.resolve();
+
+  private persistStore(): Promise<void> {
     const storePath = this.getStorePath();
-    try {
+    this.writes = this.writes.then(async () => {
       await fs.mkdir(path.dirname(storePath), { recursive: true });
-      await fs.writeFile(storePath, JSON.stringify(this.store, null, 2), 'utf8');
-    } catch {
-      // Ignore disk write issues in read-only test harnesses.
-    }
+      await fs.writeFile(storePath + '.tmp', JSON.stringify(this.store), { mode: 0o600 });
+      await fs.rename(storePath + '.tmp', storePath);
+    }).catch(() => {
+      console.warn('[frameMuse] Gagal menyimpan hasil belajar lokal.');
+    });
+    return this.writes;
   }
 
   getParameters(): AgentMemoryParameters {
@@ -554,6 +576,9 @@ export class AgentMemoryEngine {
       memoryMarkdown: this.memoryMarkdown,
       skills: [...this.store.skills].sort((a, b) => b.lastVerifiedAt - a.lastVerifiedAt),
       episodes: [...this.store.episodes].sort((a, b) => b.lastVerifiedAt - a.lastVerifiedAt),
+      facts: [...this.store.facts].sort((a, b) => b.lastVerifiedAt - a.lastVerifiedAt),
+      anchors: [...this.store.anchors].sort((a, b) => b.lastVerifiedAt - a.lastVerifiedAt).slice(0, 60),
+      builtinSkillsCount: BUILTIN_WINDOWS_SKILLS.length,
       totalRunsLearned: this.store.totalRunsLearned,
       lastConsolidatedAt: this.store.lastConsolidatedAt,
     };
@@ -569,7 +594,7 @@ export class AgentMemoryEngine {
     this.parameters = parseMemoryMarkdownParameters(cleaned);
     const mdPath = this.getMarkdownPath();
     await fs.mkdir(path.dirname(mdPath), { recursive: true });
-    await fs.writeFile(mdPath, cleaned, 'utf8');
+    await fs.writeFile(mdPath, cleaned, { mode: 0o600 });
     return this.getSnapshot();
   }
 
@@ -579,14 +604,16 @@ export class AgentMemoryEngine {
     this.parameters = parseMemoryMarkdownParameters(DEFAULT_AGENT_MEMORY_MD);
     const mdPath = this.getMarkdownPath();
     await fs.mkdir(path.dirname(mdPath), { recursive: true });
-    await fs.writeFile(mdPath, DEFAULT_AGENT_MEMORY_MD, 'utf8');
+    await fs.writeFile(mdPath, DEFAULT_AGENT_MEMORY_MD, { mode: 0o600 });
     return this.getSnapshot();
   }
 
-  async deleteItem(kind: 'skill' | 'episode', id: string): Promise<AgentMemorySnapshot> {
+  async deleteItem(kind: 'skill' | 'episode' | 'fact', id: string): Promise<AgentMemorySnapshot> {
     await this.init();
     if (kind === 'skill') {
       this.store.skills = this.store.skills.filter((s) => s.id !== id);
+    } else if (kind === 'fact') {
+      this.store.facts = this.store.facts.filter((f) => f.id !== id);
     } else {
       this.store.episodes = this.store.episodes.filter((e) => e.id !== id);
     }
@@ -597,9 +624,11 @@ export class AgentMemoryEngine {
   async clearLearnedMemory(): Promise<AgentMemorySnapshot> {
     await this.init();
     this.store = {
-      version: 1,
+      version: 2,
       skills: [],
       episodes: [],
+      facts: [],
+      anchors: [],
       totalRunsLearned: 0,
     };
     await this.persistStore();
@@ -610,8 +639,7 @@ export class AgentMemoryEngine {
    * Builds a concise, context-aware operational doctrine digest extracted from MEMORY.md
    * tailored to the active application (Browser, Excel, Word/PowerPoint, Outlook, Windows OS).
    */
-  buildContextualDoctrine(activeApp: string, intent: string): string {
-    const combined = `${activeApp} ${intent}`.toLowerCase();
+  buildContextualDoctrine(activeApp: string, intent: string, includePrivate = false): string {
     const tips: string[] = [
       '5 HUKUM PENALARAN (MEMORY.md):',
       '1) Observe-Before-Act: Verifikasi jendela/tab/elemen aktif sebelum mengirim input.',
@@ -621,26 +649,12 @@ export class AgentMemoryEngine {
       '5) Zero-Trust & HITL: Jangan mengeksekusi aksi destruktif massal, transfer finansial, atau kirim pesan sensitif tanpa ask_user.',
     ];
 
-    if (/chrome|edge|firefox|browser|youtube|tab|web|http|google/.test(combined)) {
-      tips.push(
-        'PLAYBOOK BROWSER: Untuk berpindah/buka alamat pakai Ctrl+L lalu ketik URL + Enter (atau aksi open_url); untuk tab baru pakai Ctrl+T; untuk berpindah antar-tab bisa pakai Ctrl+Tab atau Ctrl+1..8 jika klik tab gagal; jika muncul CAPTCHA/login/MFA panggil ask_user.'
-      );
+    const winSkills = selectRelevantWindowsSkills(activeApp, intent, includePrivate ? this.store.skills : [], 3);
+    if (winSkills.promptBlock) {
+      tips.push('', winSkills.promptBlock);
     }
-    if (/excel|xlsx|csv|sheet|spreadsheet/.test(combined)) {
-      tips.push(
-        'PLAYBOOK EXCEL: Jika ribbon/shortcut tidak merespons, kirim tombol Escape dulu (keluar dari Cell Edit Mode); cek bar kuning Protected View; jangan menimpa sel ber-formula (=...) kecuali diminta.'
-      );
-    }
-    if (/word|winword|docx|powerpoint|powerpnt|ppt|slide|dokumen/.test(combined)) {
-      tips.push(
-        'PLAYBOOK WORD/PPT: Pastikan area dokumen fokus sebelum mengetik; gunakan Ctrl+S untuk menyimpan; periksa dialog Save As atau Document Recovery jika muncul.'
-      );
-    }
-    if (/outlook|mail|email/.test(combined)) {
-      tips.push(
-        'PLAYBOOK OUTLOOK: Selalu verifikasi penerima To/Cc dan lampiran; minta konfirmasi ask_user sebelum mengirim email penting ke pihak eksternal.'
-      );
-    }
+
+    if (!includePrivate) return tips.join('\n');
 
     // Also include any custom user-added lines under "## Custom" or "## Catatan Tambahan" in MEMORY.md
     const customSection = /^##\s+(?:Custom|Catatan|Aturan Tambahan|SOP Kustom)[^\n]*\n([\s\S]{1,1200})/im.exec(
@@ -730,17 +744,75 @@ export class AgentMemoryEngine {
         );
       }
     }
+    const scoredFacts = this.store.facts
+      .map((f) => ({
+        ...f,
+        score: computeMemoryRetrievalScore({
+          queryText,
+          candidateText: `${f.topic} ${f.fact} ${f.appContext}`,
+          lastVerifiedAt: f.lastVerifiedAt,
+          successCount: f.reinforcementCount,
+          failCount: 0,
+          queryApp: params.appContext,
+          candidateApp: f.appContext,
+          now,
+        }),
+      }))
+      .filter((f) => f.score >= 0.22)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4);
+
+    const appLower = params.appContext.toLowerCase();
+    const matchedAnchors = this.store.anchors
+      .filter((a) => {
+        const ac = a.appContext.toLowerCase();
+        return ac && appLower && (appLower.includes(ac) || ac.includes(appLower.split('—')[0].trim()));
+      })
+      .sort((a, b) => b.successCount - a.successCount)
+      .slice(0, 5);
+
+    if (scoredFacts.length > 0) {
+      lines.push('MEMORI SEMANTIK & FAKTA LINGKUNGAN (Tier 4):');
+      for (const f of scoredFacts) {
+        lines.push(`- [${f.topic}] ${f.fact}`);
+      }
+    }
+
+    if (matchedAnchors.length > 0) {
+      lines.push('JANGKAR UIA TERPELAJARI DARI PENGAMATAN SEBELUMNYA:');
+      for (const a of matchedAnchors) {
+        lines.push(
+          `- [${a.controlType}] "${a.elementName}"${a.automationId ? ` (autoId:${a.automationId})` : ''} di (~${Math.round(a.normX * 1000)}, ${Math.round(a.normY * 1000)}) [sukses ${a.successCount}x]`
+        );
+      }
+    }
+
     if (degradedWarnings.length > 0) {
       lines.push('CIRCUIT BREAKER (STRATEGI USANG/GAGAL — HINDARI):');
       lines.push(...degradedWarnings);
     }
 
+    const activeBuiltinSkills = selectRelevantWindowsSkills(
+      params.appContext,
+      params.intent,
+      this.store.skills,
+      3
+    ).selected.map((s) => s.name);
+
     return {
       skills: healthySkills,
       episodes: scoredEpisodes,
+      facts: scoredFacts,
+      anchors: matchedAnchors,
+      activeBuiltinSkills,
       degradedWarnings,
       promptBlock: lines.join('\n'),
-      totalHints: healthySkills.length + scoredEpisodes.length + degradedWarnings.length,
+      totalHints:
+        healthySkills.length +
+        scoredEpisodes.length +
+        scoredFacts.length +
+        matchedAnchors.length +
+        degradedWarnings.length,
     };
   }
 
@@ -976,5 +1048,194 @@ export class AgentMemoryEngine {
     this.store.lastConsolidatedAt = now;
     await this.persistStore();
     return { promoted, decayed, snapshot: this.getSnapshot() };
+  }
+
+  /**
+   * Explicitly teaches or saves a verified Windows skill (from user instruction or agent self-discovery).
+   */
+  async teachSkill(input: {
+    appContext: string;
+    intent: string;
+    procedureSummary: string;
+    lesson?: string;
+    strategy?: string;
+  }): Promise<AgentMemorySnapshot> {
+    await this.init();
+    const cleanApp = scrubSensitiveText(input.appContext || 'Windows').slice(0, 80);
+    const cleanIntent = scrubSensitiveText(input.intent).slice(0, 180);
+    const cleanProc = scrubSensitiveText(input.procedureSummary).slice(0, 300);
+    const cleanLesson = scrubSensitiveText(input.lesson || 'Dipelajari langsung dari pengajaran/pengamatan.').slice(0, 220);
+
+    if ([cleanIntent, cleanProc, cleanLesson].some(value => value.includes('[REDACTED'))) {
+      throw new Error('Skill berisi data rahasia. Tidak disimpan.');
+    }
+    if (!cleanIntent || !cleanProc) {
+      throw new Error('Nama skill dan prosedur langkah tidak boleh kosong.');
+    }
+
+    const now = Date.now();
+    const match = this.store.skills.find(
+      (s) =>
+        computeSemanticSimilarity(
+          `${cleanApp} ${cleanIntent}`,
+          `${s.appContext} ${s.intent}`
+        ) >= 0.82
+    );
+
+    if (match) {
+      match.procedureSummary = cleanProc;
+      match.lesson = cleanLesson;
+      match.successCount = Math.max(match.successCount + 1, this.parameters.skillPromotionSuccesses);
+      match.reinforcementCount += 1;
+      match.lastVerifiedAt = now;
+      match.status = 'verified';
+    } else {
+      this.store.skills.unshift({
+        id: `skill-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        appContext: cleanApp,
+        intent: cleanIntent,
+        strategy: input.strategy || 'taught_skill',
+        procedureSummary: cleanProc,
+        lesson: cleanLesson,
+        status: 'verified',
+        successCount: Math.max(2, this.parameters.skillPromotionSuccesses),
+        failCount: 0,
+        reinforcementCount: 1,
+        createdAt: now,
+        lastVerifiedAt: now,
+      });
+      if (this.store.skills.length > 100) {
+        this.store.skills = this.store.skills.slice(0, 100);
+      }
+      this.store.totalRunsLearned += 1;
+    }
+
+    await this.persistStore();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Persists a durable environmental or user fact into Tier 4 Semantic Memory.
+   */
+  async rememberFact(input: {
+    topic: string;
+    fact: string;
+    appContext?: string;
+    source?: 'user' | 'observation';
+  }): Promise<AgentMemorySnapshot> {
+    await this.init();
+    const cleanTopic = scrubSensitiveText(input.topic || 'Fakta').slice(0, 80);
+    const cleanFact = scrubSensitiveText(input.fact).slice(0, 280);
+    const cleanApp = scrubSensitiveText(input.appContext || 'Windows').slice(0, 80);
+
+    if (!cleanFact || cleanFact.includes('[REDACTED')) {
+      if (input.source === 'user') throw new Error('Fakta kosong atau berisi data rahasia. Tidak disimpan.');
+      return this.getSnapshot();
+    }
+
+    const now = Date.now();
+    const match = this.store.facts.find(
+      (f) =>
+        computeSemanticSimilarity(`${cleanTopic} ${cleanFact}`, `${f.topic} ${f.fact}`) >= 0.82
+    );
+
+    if (match) {
+      match.fact = cleanFact;
+      match.reinforcementCount += 1;
+      match.confidence = Math.min(1, match.confidence + 0.1);
+      match.lastVerifiedAt = now;
+    } else {
+      this.store.facts.unshift({
+        id: `fact-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        topic: cleanTopic,
+        fact: cleanFact,
+        appContext: cleanApp,
+        source: input.source || 'observation',
+        confidence: input.source === 'user' ? 1.0 : 0.78,
+        reinforcementCount: 1,
+        createdAt: now,
+        lastVerifiedAt: now,
+      });
+      if (this.store.facts.length > 120) {
+        this.store.facts = this.store.facts.slice(0, 120);
+      }
+    }
+
+    await this.persistStore();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Continuous Observation Learner: learns reliable UIA anchors & effective shortcuts
+   * automatically whenever a step produces a verified state change.
+   */
+  async recordObservation(input: {
+    appContext: string;
+    action: CursorAgentAction;
+    matchedElement?: DesktopUiElementInfo;
+    stateChanged: boolean;
+    diffPct: number;
+  }): Promise<void> {
+    if (!input.stateChanged) return;
+    await this.init();
+
+    const cleanApp = scrubSensitiveText(input.appContext || 'Windows').split('—')[0].trim().slice(0, 64);
+    const now = Date.now();
+    let dirty = false;
+
+    // 1. Learn reliable UIA control anchors on verified click/double_click
+    if (
+      input.matchedElement &&
+      input.matchedElement.name &&
+      (input.action.action === 'click' || input.action.action === 'double_click')
+    ) {
+      const el = input.matchedElement;
+      const cleanName = scrubSensitiveText(el.name).slice(0, 72);
+      if (cleanName && !cleanName.includes('[REDACTED')) {
+        const existing = this.store.anchors.find(
+          (a) =>
+            a.appContext.toLowerCase() === cleanApp.toLowerCase() &&
+            ((el.automationId && a.automationId === el.automationId) ||
+              a.elementName.toLowerCase() === cleanName.toLowerCase())
+        );
+        const cx = Number((el.normX + el.normW / 2).toFixed(4));
+        const cy = Number((el.normY + el.normH / 2).toFixed(4));
+        if (existing) {
+          existing.successCount += 1;
+          existing.normX = cx;
+          existing.normY = cy;
+          existing.lastVerifiedAt = now;
+        } else {
+          this.store.anchors.unshift({
+            id: `anc-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            appContext: cleanApp,
+            elementName: cleanName,
+            automationId: el.automationId || undefined,
+            controlType: el.controlType,
+            normX: cx,
+            normY: cy,
+            successCount: 1,
+            lastVerifiedAt: now,
+          });
+          if (this.store.anchors.length > 120) {
+            this.store.anchors = this.store.anchors.slice(0, 120);
+          }
+        }
+        dirty = true;
+      }
+    }
+
+    // 2. Auto-consolidate periodically every 5 learned runs
+    if (this.store.totalRunsLearned > 0 && this.store.totalRunsLearned % 5 === 0) {
+      const lastCons = this.store.lastConsolidatedAt ?? 0;
+      if (now - lastCons > 60_000) {
+        await this.consolidate();
+        return;
+      }
+    }
+
+    if (dirty) {
+      await this.persistStore();
+    }
   }
 }

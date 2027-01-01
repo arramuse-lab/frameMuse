@@ -14,6 +14,7 @@ import {
 import path from 'node:path';
 import { FloatingAgentController } from './agentFloatingWindow';
 import { CursorAgentManager } from './cursorAgent';
+import { BUILTIN_WINDOWS_SKILLS } from './windowsSkills';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
 import { FrameMuseExtensionsManager } from './extensionsManager';
@@ -767,11 +768,13 @@ function registerIpcHandlers(): void {
     return saveMemory(app.getPath('userData'), value);
   });
   ipcMain.handle('fm:agent-clear', () => cursorAgentManager.clearHistory());
-  ipcMain.handle('fm:agent-memory-get', async () => {
+  ipcMain.handle('fm:agent-memory-get', async (event) => {
+    checkMemorySender(event);
     await cursorAgentManager.init();
     return cursorAgentManager.memory.getSnapshot();
   });
-  ipcMain.handle('fm:agent-memory-save-md', async (_event, markdown: string) => {
+  ipcMain.handle('fm:agent-memory-save-md', async (event, markdown: string) => {
+    checkMemorySender(event);
     try {
       const snapshot = await cursorAgentManager.memory.saveMemoryMarkdown(markdown);
       return { ok: true, snapshot };
@@ -782,7 +785,8 @@ function registerIpcHandlers(): void {
       };
     }
   });
-  ipcMain.handle('fm:agent-memory-reset-md', async () => {
+  ipcMain.handle('fm:agent-memory-reset-md', async (event) => {
+    checkMemorySender(event);
     try {
       const snapshot = await cursorAgentManager.memory.resetMemoryMarkdown();
       return { ok: true, snapshot };
@@ -795,19 +799,59 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'fm:agent-memory-delete',
-    async (_event, payload: { kind: 'skill' | 'episode'; id: string }) => {
+    async (event, payload: { kind: 'skill' | 'episode' | 'fact'; id: string }) => {
+      checkMemorySender(event);
       const snapshot = await cursorAgentManager.memory.deleteItem(payload.kind, payload.id);
       return { ok: true, snapshot };
     }
   );
-  ipcMain.handle('fm:agent-memory-consolidate', async () => {
+  ipcMain.handle('fm:agent-memory-consolidate', async (event) => {
+    checkMemorySender(event);
     const res = await cursorAgentManager.memory.consolidate();
     return { ok: true, ...res };
   });
-  ipcMain.handle('fm:agent-memory-clear', async () => {
+  ipcMain.handle('fm:agent-memory-clear', async (event) => {
+    checkMemorySender(event);
     const snapshot = await cursorAgentManager.memory.clearLearnedMemory();
     return { ok: true, snapshot };
   });
+  ipcMain.handle(
+    'fm:agent-memory-teach-skill',
+    async (
+      event,
+      payload: { appContext: string; intent: string; procedureSummary: string; lesson?: string }
+    ) => {
+      checkMemorySender(event);
+      try {
+        const snapshot = await cursorAgentManager.memory.teachSkill(payload);
+        return { ok: true, snapshot };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Gagal mengajarkan skill baru.',
+        };
+      }
+    }
+  );
+  ipcMain.handle(
+    'fm:agent-memory-remember-fact',
+    async (event, payload: { topic: string; fact: string; appContext?: string }) => {
+      checkMemorySender(event);
+      try {
+        const snapshot = await cursorAgentManager.memory.rememberFact({
+          ...payload,
+          source: 'user',
+        });
+        return { ok: true, snapshot };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Gagal menyimpan fakta memori.',
+        };
+      }
+    }
+  );
+  ipcMain.handle('fm:agent-windows-skills', () => BUILTIN_WINDOWS_SKILLS);
 }
 
 app.whenReady().then(async () => {

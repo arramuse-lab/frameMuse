@@ -116,10 +116,19 @@ const bridge: FrameMuseBridge = {
   saveAgentMemoryMarkdown: (markdown: string) =>
     ipcRenderer.invoke('fm:agent-memory-save-md', markdown),
   resetAgentMemoryMarkdown: () => ipcRenderer.invoke('fm:agent-memory-reset-md'),
-  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode'; id: string }) =>
+  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode' | 'fact'; id: string }) =>
     ipcRenderer.invoke('fm:agent-memory-delete', payload),
   consolidateAgentMemory: () => ipcRenderer.invoke('fm:agent-memory-consolidate'),
   clearAgentLearnedMemory: () => ipcRenderer.invoke('fm:agent-memory-clear'),
+  teachAgentSkill: (payload: {
+    appContext: string;
+    intent: string;
+    procedureSummary: string;
+    lesson?: string;
+  }) => ipcRenderer.invoke('fm:agent-memory-teach-skill', payload),
+  rememberAgentFact: (payload: { topic: string; fact: string; appContext?: string }) =>
+    ipcRenderer.invoke('fm:agent-memory-remember-fact', payload),
+  listWindowsSkills: () => ipcRenderer.invoke('fm:agent-windows-skills'),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>

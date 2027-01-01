@@ -576,10 +576,10 @@ public static class FrameMuseWin32 {
         if (!GetCursorPos(out start)) {
             start = new POINT { X = targetX, Y = targetY };
         }
-        int totalSteps = Math.Max(1, Math.Min(24, steps));
+        int totalSteps = Math.Max(1, Math.Min(8, steps > 8 ? 6 : steps));
         double dxTotal = targetX - start.X;
         double dyTotal = targetY - start.Y;
-        if (Math.Abs(dxTotal) < 4 && Math.Abs(dyTotal) < 4) {
+        if (Math.Abs(dxTotal) < 16 && Math.Abs(dyTotal) < 16) {
             totalSteps = 1;
         }
         for (int i = 1; i <= totalSteps; i++) {
@@ -589,7 +589,7 @@ public static class FrameMuseWin32 {
             int cy = start.Y + (int)Math.Round(dyTotal * eased);
             MoveCursorPointImmediate(cx, cy, sw, sh);
             if (totalSteps > 1) {
-                System.Threading.Thread.Sleep(11);
+                System.Threading.Thread.Sleep(5);
             }
         }
     }
@@ -766,6 +766,8 @@ public static class FrameMuseUia {
         public double normW;
         public double normH;
         public bool isEnabled;
+        public string value;
+        public bool hasKeyboardFocus;
     }
 
     private static readonly HashSet<string> InteractiveTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
@@ -825,6 +827,21 @@ public static class FrameMuseUia {
                                     if (seenBoxes.Add(dedupKey)) {
                                         string label = !string.IsNullOrEmpty(name) ? name : (!string.IsNullOrEmpty(autoId) ? autoId : cType);
                                         if (label.Length > 72) label = label.Substring(0, 72);
+                                        string valStr = "";
+                                        try {
+                                            if (!el.Current.IsPassword) {
+                                                object vpObj;
+                                                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) {
+                                                    var vp = vpObj as ValuePattern;
+                                                    if (vp != null && !string.IsNullOrEmpty(vp.Current.Value)) {
+                                                        valStr = vp.Current.Value.Trim();
+                                                        if (valStr.Length > 100) valStr = valStr.Substring(0, 100);
+                                                    }
+                                                }
+                                            }
+                                        } catch {}
+                                        bool focused = false;
+                                        try { focused = el.Current.HasKeyboardFocus; } catch {}
                                         results.Add(new UiItem {
                                             id = "uia-" + (++idx).ToString(),
                                             name = label,
@@ -834,7 +851,9 @@ public static class FrameMuseUia {
                                             normY = Math.Round(cy, 4),
                                             normW = Math.Round(cw, 4),
                                             normH = Math.Round(ch, 4),
-                                            isEnabled = el.Current.IsEnabled
+                                            isEnabled = el.Current.IsEnabled,
+                                            value = valStr,
+                                            hasKeyboardFocus = focused
                                         });
                                     }
                                 }
@@ -919,6 +938,21 @@ while ($true) {
                     'restore-silent' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_SHOWNOACTIVATE) }
                     'minimize' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_MINIMIZE) }
                     'maximize' { [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_MAXIMIZE) }
+                    'snap-left' {
+                        [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_RESTORE)
+                        $sw = [Math]::Max(800, [FrameMuseWin32]::GetSystemMetrics(0))
+                        $sh = [Math]::Max(600, [FrameMuseWin32]::GetSystemMetrics(1)) - 44
+                        [void][FrameMuseWin32]::SetWindowPos($hwnd, [FrameMuseWin32]::HWND_NOTOPMOST, 0, 0, [int]($sw / 2), $sh, [FrameMuseWin32]::SWP_SHOWWINDOW)
+                        [void][FrameMuseWin32]::FocusWindow($hwnd)
+                    }
+                    'snap-right' {
+                        [void][FrameMuseWin32]::ShowWindow($hwnd, [FrameMuseWin32]::SW_RESTORE)
+                        $sw = [Math]::Max(800, [FrameMuseWin32]::GetSystemMetrics(0))
+                        $sh = [Math]::Max(600, [FrameMuseWin32]::GetSystemMetrics(1)) - 44
+                        $half = [int]($sw / 2)
+                        [void][FrameMuseWin32]::SetWindowPos($hwnd, [FrameMuseWin32]::HWND_NOTOPMOST, $half, 0, $half, $sh, [FrameMuseWin32]::SWP_SHOWWINDOW)
+                        [void][FrameMuseWin32]::FocusWindow($hwnd)
+                    }
                     'close' { [void][FrameMuseWin32]::PostMessage($hwnd, [FrameMuseWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
                     'kill' {
                         [uint32]$pidVal = 0
@@ -1041,6 +1075,8 @@ while ($true) {
                         normW = $it.normW
                         normH = $it.normH
                         isEnabled = $it.isEnabled
+                        value = $it.value
+                        hasKeyboardFocus = $it.hasKeyboardFocus
                     }
                 }
                 Write-JsonLine @{ id = $id; ok = $true; data = $arr }
@@ -1123,12 +1159,57 @@ while ($true) {
                     'pengaturan' = 'ms-settings:'
                     'snipping tool' = 'snippingtool.exe'
                     'task manager' = 'taskmgr.exe'
+                    'taskmgr' = 'taskmgr.exe'
+                    'outlook' = 'outlook.exe'
+                    'microsoft outlook' = 'outlook.exe'
+                    'onenote' = 'onenote.exe'
+                    'teams' = 'ms-teams.exe'
+                    'microsoft teams' = 'ms-teams.exe'
+                    'vscode' = 'code'
+                    'vs code' = 'code'
+                    'visual studio code' = 'code'
+                    'firefox' = 'firefox.exe'
+                    'brave' = 'brave.exe'
+                    'whatsapp' = 'whatsapp:'
+                    'telegram' = 'telegram.exe'
+                    'discord' = 'discord.exe'
+                    'slack' = 'slack.exe'
+                    'zoom' = 'zoom.exe'
+                    'spotify' = 'spotify.exe'
+                    'obs' = 'obs64.exe'
+                    'obs studio' = 'obs64.exe'
+                    'vlc' = 'vlc.exe'
+                    'control panel' = 'control.exe'
+                    'registry' = 'regedit.exe'
+                    'services' = 'services.msc'
+                    'notepad++' = 'notepad++.exe'
+                    'libreoffice' = 'soffice.exe'
+                    'windows terminal' = 'wt.exe'
+                    'store' = 'ms-windows-store:'
+                    'microsoft store' = 'ms-windows-store:'
+                    'clock' = 'ms-clock:'
+                    'calendar' = 'outlookcal:'
                 }
                 $lower = $target.ToLowerInvariant()
                 $resolved = $target
                 if ($aliases.ContainsKey($lower)) {
                     $resolved = $aliases[$lower]
                 } elseif (-not (Test-Path -LiteralPath $target) -and ($target -notmatch '^[a-zA-Z0-9-]+:$')) {
+                    $exeGuess = if ($lower.EndsWith('.exe')) { $lower } else { "$lower.exe" }
+                    $regPaths = @(
+                        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$exeGuess",
+                        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$exeGuess"
+                    )
+                    $regFound = $null
+                    foreach ($rp in $regPaths) {
+                        if (Test-Path $rp) {
+                            $val = (Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue).'(default)'
+                            if ($val -and (Test-Path $val)) { $regFound = $val; break }
+                        }
+                    }
+                    if ($regFound) {
+                        $resolved = $regFound
+                    } else {
                     $startDirs = @(
                         (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
                         (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
@@ -1147,6 +1228,7 @@ while ($true) {
                     }
                     if ($foundLnk) {
                         $resolved = $foundLnk
+                    }
                     }
                 }
                 $proc = $null
@@ -1201,6 +1283,18 @@ while ($true) {
                         screenHeight = $sh
                     }
                 }
+            }
+            'getClipboard' {
+                $clip = ''
+                try { $clip = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}
+                if ($null -eq $clip) { $clip = '' }
+                if ($clip.Length -gt 4000) { $clip = $clip.Substring(0, 4000) }
+                Write-JsonLine @{ id = $id; ok = $true; data = $clip }
+            }
+            'setClipboard' {
+                $val = if ($null -ne $req.text) { [string]$req.text } else { '' }
+                Set-Clipboard -Value $val
+                Write-JsonLine @{ id = $id; ok = $true }
             }
             default {
                 Write-JsonLine @{ id = $id; ok = $false; error = "Unknown cmd: $cmd" }
@@ -2080,6 +2174,87 @@ export class DesktopController {
       // Ignore foreground query errors.
     }
     return null;
+  }
+
+  async getClipboardText(): Promise<string> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('getClipboard', {}, 2500);
+        if (res.ok && typeof res.data === 'string') {
+          return res.data;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const { clipboard } = await import('electron');
+      const txt = await Promise.resolve(clipboard.readText());
+      return String(txt || '').slice(0, 4000);
+    } catch {
+      return '';
+    }
+  }
+
+  async setClipboardText(text: string): Promise<{ ok: boolean; error?: string }> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('setClipboard', { text }, 2500);
+        if (res.ok) return { ok: true };
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const { clipboard } = await import('electron');
+      clipboard.writeText(text);
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Gagal menulis ke clipboard.',
+      };
+    }
+  }
+
+  async runPowerShellCommand(
+    command: string,
+    timeoutMs = 6000
+  ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
+    if (process.platform !== 'win32') {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: 'Eksekusi PowerShell Windows hanya tersedia pada sistem operasi Windows.',
+        exitCode: 1,
+      };
+    }
+    try {
+      const wrapped = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); ${command}`;
+      const { stdout, stderr } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', wrapped],
+        {
+          timeout: Math.max(1500, Math.min(15000, timeoutMs)),
+          maxBuffer: 512 * 1024,
+          windowsHide: true,
+        }
+      );
+      return {
+        ok: true,
+        stdout: String(stdout ?? '').trim().slice(0, 4000),
+        stderr: String(stderr ?? '').trim().slice(0, 1000),
+        exitCode: 0,
+      };
+    } catch (error) {
+      const err = error as { stdout?: string; stderr?: string; message?: string; code?: number };
+      return {
+        ok: false,
+        stdout: String(err.stdout ?? '').trim().slice(0, 2000),
+        stderr: String(err.stderr || err.message || 'Perintah PowerShell gagal.').trim().slice(0, 1000),
+        exitCode: typeof err.code === 'number' ? err.code : 1,
+      };
+    }
   }
 
   dispose(): void {

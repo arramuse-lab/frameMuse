@@ -29,9 +29,16 @@ import {
 } from './agentMemory';
 import { DesktopController } from './desktopController';
 import { DesktopFrameServer } from './desktopFrameServer';
+import {
+  classifyPowerShellSafety,
+  selectRelevantWindowsSkills,
+  parseRememberFactMessage,
+  parseTeachSkillMessage,
+} from './windowsSkills';
 import type {
   CursorAgentAction,
   CursorAgentActionType,
+  CursorAgentMicroAction,
   CursorAgentConfigPublic,
   CursorAgentConfigUpdate,
   CursorAgentProvider,
@@ -60,6 +67,7 @@ interface PersistedAgentConfig {
   stepDelayMs: number;
   requireApproval: boolean;
   keepHostVisible: boolean;
+  fastMode?: boolean;
 }
 
 interface ResolvedSecrets {
@@ -106,10 +114,11 @@ const DEFAULT_CONFIG: PersistedAgentConfig = {
   openaiModel: 'gpt-4o',
   customBaseUrl: 'http://127.0.0.1:11434/v1',
   customModel: 'qwen2.5vl:7b',
-  maxSteps: 15,
-  stepDelayMs: 750,
+  maxSteps: 25,
+  stepDelayMs: 250,
   requireApproval: false,
   keepHostVisible: false,
+  fastMode: true,
 };
 
 const VALID_ACTIONS = new Set<CursorAgentActionType>([
@@ -124,6 +133,12 @@ const VALID_ACTIONS = new Set<CursorAgentActionType>([
   'launch_app',
   'switch_window',
   'open_url',
+  'batch_actions',
+  'clipboard_read',
+  'clipboard_write',
+  'run_command',
+  'window_control',
+  'learn_skill',
   'wait',
   'ask_user',
   'done',
@@ -152,6 +167,8 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
         'uia_control',
         'visual_gui',
         'app_switch',
+        'shell_automation',
+        'batch_macro',
         'recovery',
         'hitl',
       ],
@@ -171,10 +188,64 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
         'launch_app',
         'switch_window',
         'open_url',
+        'batch_actions',
+        'clipboard_read',
+        'clipboard_write',
+        'run_command',
+        'window_control',
+        'learn_skill',
         'wait',
         'ask_user',
         'done',
       ],
+    },
+    plan: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Rencana langkah terstruktur (Goal DAG, 2..6 langkah) untuk menyelesaikan tugas kompleks. Isi pada langkah awal atau saat rencana berubah.',
+    },
+    actions: {
+      type: 'array',
+      description: 'Untuk aksi batch_actions: hingga 4 aksi mikro deterministik berurutan (click/double_click/type_text/press_key/wait) yang dieksekusi sekaligus dalam satu giliran agar sangat responsif.',
+      items: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['click', 'double_click', 'right_click', 'type_text', 'press_key', 'wait'] },
+          element_id: { type: 'string' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          text: { type: 'string' },
+          key: { type: 'string' },
+          ctrl: { type: 'boolean' },
+          alt: { type: 'boolean' },
+          shift: { type: 'boolean' },
+          meta: { type: 'boolean' },
+          wait_ms: { type: 'number' },
+        },
+        required: ['action'],
+      },
+    },
+    command: {
+      type: 'string',
+      description: 'Perintah PowerShell Windows aman (utamakan read-only seperti Get-ChildItem, Get-Content, Get-Process, Test-Path) untuk aksi run_command.',
+    },
+    window_action: {
+      type: 'string',
+      enum: ['maximize', 'minimize', 'restore', 'snap_left', 'snap_right', 'close'],
+      description: 'Aksi manajemen jendela Windows native untuk window_control.',
+    },
+    observed_fact: {
+      type: 'string',
+      description: 'Fakta penting dari pengamatan layar/sistem (mis. path folder, nama proyek, konfigurasi aplikasi — BUKAN password/PII) untuk disimpan ke Memori Semantik Tier 4.',
+    },
+    skill_name: {
+      type: 'string',
+      description: 'Nama skill baru yang dipelajari saat memakai aksi learn_skill.',
+    },
+    skill_steps: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Langkah-langkah ringkas skill baru yang terbukti efektif.',
     },
     element_id: {
       type: 'string',
@@ -230,27 +301,30 @@ const ACTION_JSON_SCHEMA: Record<string, unknown> = {
   required: ['thought', 'action'],
 };
 
-const SYSTEM_INSTRUCTION = `Kamu adalah Agen Kursor Desktop AI otonom berbasis arsitektur Memori 6-Tier (MEMORY.md) di Windows.
-Tugasmu adalah menyelesaikan perintah pengguna dengan penalaran adaptif yang terus berkembang: pecah tugas menjadi sub-tujuan, verifikasi hasil setiap langkah, hindari pengulangan buta, dan pelajari strategi yang efektif.
+const SYSTEM_INSTRUCTION = `Kamu adalah Agen AI Otonom Spesialis Windows (FrameMuse Genius Agent) berbasis Arsitektur Memori 6-Tier (MEMORY.md) yang responsif, jenius, dan terus belajar dari setiap pengamatan.
 
-PRINSIP INTI (WAJIB DIPATUHI):
-1. OBSERVE-BEFORE-ACT: Selalu periksa Jendela Aktif, Elemen UIA, dan Screenshot sebelum bertindak. Jangan berasumsi fokus jendela/tab sudah benar.
-2. DETERMINISTIK SEBELUM VISUAL (Programmatic-First, GUI-Fallback):
-   - Jika ada tombol/tab/kolom di "Elemen UI Terdeteksi", utamakan klik memakai "element_id" (mis. "uia-5") bersama (x, y)-nya.
-   - Utamakan pintasan keyboard deterministik ("press_key") dibanding menebak klik kecil: contoh di Chrome/Edge gunakan Ctrl+L untuk address bar, Ctrl+T tab baru, Ctrl+Tab / Ctrl+1..8 pindah tab, Enter untuk konfirmasi, Escape untuk tutup popup / keluar Excel Edit Mode, Ctrl+S untuk simpan, Alt+Tab / switch_window untuk pindah aplikasi.
-   - Untuk membuka URL baru, gunakan "open_url" atau Ctrl+L + type_text + Enter.
-   - Untuk membuka aplikasi Windows, gunakan "launch_app"; jika sudah terbuka di daftar jendela, gunakan "switch_window".
+KEUNGGULAN & PRINSIP INTI (WAJIB DIPATUHI):
+1. RENCANA CERDAS & OBSERVE-BEFORE-ACT:
+   - Pada langkah 1 (atau saat konteks berubah drastis), pecah tugas kompleks menjadi "plan" (2..6 langkah terukur) dan perbarui "subgoal".
+   - Selalu baca Jendela Aktif, Elemen UIA (termasuk status [FOKUS] dan val="..."), Hasil Clipboard/PowerShell, dan Screenshot sebelum bertindak.
+2. CEPAT, RESPONSIF & DETERMINISTIK (Programmatic-First, Batch-First, GUI-Fallback):
+   - GABUNGKAN aksi berurutan yang pasti ke dalam SATU "batch_actions" (maks 4 aksi mikro) agar 3x-5x lebih cepat! Contoh: klik kolom pencarian + ketik teks + tekan Enter; atau di Browser: Ctrl+L + ketik URL + Enter; atau di Calculator: Escape + ketik "125*8" + Enter.
+   - Gunakan "run_command" (PowerShell aman) untuk inspeksi file/folder/proses/sistem Windows secara instan & 100% akurat daripada mengklik Explorer satu per satu.
+   - Gunakan "window_control" (maximize/minimize/restore/snap_left/snap_right/close) untuk mengatur tata letak jendela Windows secara instan.
+   - Gunakan "clipboard_read" / "clipboard_write" untuk menyalin/membaca data lintas aplikasi dengan presisi tinggi.
+   - Jika ada tombol/kolom di "Elemen UI Terdeteksi", selalu prioritaskan "element_id" (mis. "uia-5") bersama (x, y)-nya.
+   - Untuk membuka aplikasi Windows apa pun, gunakan "launch_app"; jika sudah terbuka di daftar jendela, gunakan "switch_window".
 3. POST-ACTION VERIFICATION & ANTI-REPEAT (LOOP GUARD):
-   - Selalu baca status [TERVERIFIKASI: layar berubah] vs [PERINGATAN: layar TIDAK BERUBAH] pada riwayat langkah.
+   - Selalu periksa badge [TERVERIFIKASI: berubah] vs [PERINGATAN: layar TIDAK BERUBAH] pada riwayat.
    - DILARANG KERAS mengulang klik di koordinat yang sama/berdekatan jika langkah sebelumnya tidak mengubah layar atau masuk daftar "AKSI DIBLOKIR LOOP GUARD"!
-   - Jika sebuah aksi gagal mengubah layar: tulis evaluasi jujur di "reflection" (apakah jendela belum fokus? tertutup dialog? butuh double_click? salah area?) lalu WAJIB GANTI STRATEGI (mis. pakai shortcut keyboard, switch_window dulu, klik elemen UIA berbeda, scroll, atau open_url).
-4. BERKEMBANG & BELAJAR (ADAPTIVE MEMORY):
-   - Manfaatkan "SKILL PROSEDURAL TERPELAJARI" & "PENGALAMAN PEMULIHAN EPISODIK" dari memori bila relevan.
-   - Isi "subgoal" agar rencana tetap terarah, "milestone_completed" saat tahapan selesai, dan "lesson_learned" saat menemukan cara yang terbukti berhasil keluar dari kendala.
-   - Gunakan "remember_key" & "remember_value" saat perlu memindahkan data antar aplikasi (JANGAN simpan password/OTP/API key).
+   - Jika aksi gagal mengubah layar: analisis penyebab di "reflection" (fokus hilang? Excel Edit Mode? dialog modal?) lalu WAJIB GANTI STRATEGI.
+4. TERUS BERKEMBANG & BELAJAR DARI PENGAMATAN:
+   - Pelajari dan manfaatkan "PENGETAHUAN SKILL WINDOWS AKTIF", "SKILL PROSEDURAL TERPELAJARI", "MEMORI SEMANTIK (Tier 4)", dan "JANGKAR UIA TERPELAJARI".
+   - Catat fakta lingkungan/workflow penting yang kamu amati di "observed_fact" (tanpa password/PII), catat trik sukses di "lesson_learned", atau simpan prosedur baru dengan aksi "learn_skill".
+   - Gunakan "remember_key" & "remember_value" untuk memindahkan nilai penting antar-aplikasi.
 5. ZERO-TRUST & HITL:
-   - Minta konfirmasi lewat "ask_user" sebelum aksi berisiko tinggi (hapus file permanen, transaksi finansial, kirim pesan sensitif ke eksternal, atau CAPTCHA/MFA).
-   - Segera kembalikan aksi "done" begitu hasil akhir perintah pengguna sudah terlihat terverifikasi di layar.
+   - Minta konfirmasi via "ask_user" sebelum aksi berisiko tinggi (hapus file permanen, transaksi finansial, kirim email/chat eksternal, perintah PowerShell yang memodifikasi sistem, atau CAPTCHA/MFA).
+   - Segera kembalikan aksi "done" begitu hasil akhir perintah pengguna sudah terverifikasi di layar atau output sistem.
 
 ATURAN KOORDINAT:
 - Skala x, y, to_x, to_y adalah 0..1000 (0=kiri/atas, 1000=kanan/bawah) terhadap screenshot aktif.
@@ -385,6 +459,8 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
     rawStrategy === 'uia_control' ||
     rawStrategy === 'visual_gui' ||
     rawStrategy === 'app_switch' ||
+    rawStrategy === 'shell_automation' ||
+    rawStrategy === 'batch_macro' ||
     rawStrategy === 'recovery' ||
     rawStrategy === 'hitl'
   ) {
@@ -399,7 +475,79 @@ export function parseAgentActionJson(rawText: string): CursorAgentAction {
   if (typeof parsed.remember_value === 'string' && parsed.remember_value.trim()) {
     action.remember_value = parsed.remember_value.trim().slice(0, 180);
   }
+  if (typeof parsed.command === 'string' && parsed.command.trim()) {
+    if (parsed.command.trim().length > 600) throw new Error('Perintah PowerShell terlalu panjang.');
+    action.command = parsed.command.trim();
+  }
+  const rawWinAct = typeof parsed.window_action === 'string' ? parsed.window_action.trim() : '';
+  if (
+    rawWinAct === 'maximize' ||
+    rawWinAct === 'minimize' ||
+    rawWinAct === 'restore' ||
+    rawWinAct === 'snap_left' ||
+    rawWinAct === 'snap_right' ||
+    rawWinAct === 'close'
+  ) {
+    action.window_action = rawWinAct;
+  }
+  if (Array.isArray(parsed.plan)) {
+    const cleanPlan = parsed.plan
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim().slice(0, 140))
+      .slice(0, 8);
+    if (cleanPlan.length > 0) {
+      action.plan = cleanPlan;
+    }
+  }
+  if (typeof parsed.observed_fact === 'string' && parsed.observed_fact.trim()) {
+    action.observed_fact = parsed.observed_fact.trim().slice(0, 260);
+  }
+  if (typeof parsed.skill_name === 'string' && parsed.skill_name.trim()) {
+    action.skill_name = parsed.skill_name.trim().slice(0, 120);
+  }
+  if (Array.isArray(parsed.skill_steps)) {
+    const cleanSteps = parsed.skill_steps
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim().slice(0, 140))
+      .slice(0, 8);
+    if (cleanSteps.length > 0) {
+      action.skill_steps = cleanSteps;
+    }
+  }
+  if (Array.isArray(parsed.actions)) {
+    const validMicro = new Set(['click', 'double_click', 'right_click', 'type_text', 'press_key', 'wait']);
+    const microList: CursorAgentMicroAction[] = [];
+    for (const rawItem of parsed.actions.slice(0, 4)) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      const act = String(item.action ?? '').trim().toLowerCase();
+      if (!validMicro.has(act)) continue;
+      const m: CursorAgentMicroAction = { action: act as CursorAgentMicroAction['action'] };
+      if (typeof item.element_id === 'string' && item.element_id.trim()) m.element_id = item.element_id.trim();
+      if (item.x !== undefined) m.x = clamp1000(item.x);
+      if (item.y !== undefined) m.y = clamp1000(item.y);
+      if (typeof item.text === 'string') m.text = item.text;
+      if (typeof item.key === 'string') m.key = item.key;
+      if (typeof item.ctrl === 'boolean') m.ctrl = item.ctrl;
+      if (typeof item.alt === 'boolean') m.alt = item.alt;
+      if (typeof item.shift === 'boolean') m.shift = item.shift;
+      if (typeof item.meta === 'boolean') m.meta = item.meta;
+      if (item.wait_ms !== undefined) {
+        const w = Number.parseInt(String(item.wait_ms), 10);
+        if (Number.isFinite(w)) m.wait_ms = Math.max(50, Math.min(2000, w));
+      }
+      microList.push(m);
+    }
+    if (microList.length > 0) {
+      action.actions = microList;
+    }
+  }
 
+  if (action.action === 'run_command' && !action.command) throw new Error('Perintah PowerShell kosong.');
+  if (action.action === 'batch_actions' &&
+      (!Array.isArray(parsed.actions) || !action.actions || action.actions.length !== parsed.actions.length)) {
+    throw new Error('Batch harus berisi 1–4 aksi yang didukung.');
+  }
   return action;
 }
 
@@ -436,6 +584,21 @@ export function formatActionSummary(action: CursorAgentAction): string {
       return `Beralih ke jendela: ${action.app_target || '(kosong)'}`;
     case 'open_url':
       return `Buka URL: ${action.url || ''}`;
+    case 'batch_actions': {
+      const count = action.actions?.length ?? 0;
+      const preview = (action.actions ?? []).map((a) => a.action).join(' → ');
+      return `Batch (${count} aksi): ${preview || 'kosong'}`;
+    }
+    case 'clipboard_read':
+      return 'Baca isi Clipboard Windows';
+    case 'clipboard_write':
+      return `Salin ke Clipboard: "${(action.text ?? '').slice(0, 40)}"`;
+    case 'run_command':
+      return `PowerShell: ${(action.command ?? '').slice(0, 60)}`;
+    case 'window_control':
+      return `Kontrol jendela: ${action.window_action || 'maximize'}`;
+    case 'learn_skill':
+      return `Pelajari skill: ${action.skill_name || 'Prosedur baru'}`;
     case 'wait':
       return `Tunggu ${action.wait_ms ?? 1000} ms`;
     case 'ask_user':
@@ -582,6 +745,7 @@ export class CursorAgentManager {
       stepDelayMs: this.config.stepDelayMs,
       requireApproval: this.config.requireApproval,
       keepHostVisible: this.config.keepHostVisible,
+      fastMode: this.config.fastMode !== false,
     };
   }
 
@@ -656,6 +820,9 @@ export class CursorAgentManager {
       }
       if (typeof patch.keepHostVisible === 'boolean') {
         this.config.keepHostVisible = patch.keepHostVisible;
+      }
+      if (typeof patch.fastMode === 'boolean') {
+        this.config.fastMode = patch.fastMode;
       }
 
       await this.persistConfig();
@@ -884,6 +1051,7 @@ export class CursorAgentManager {
     historyText: string;
     workingMemory: WorkingMemoryState;
     retrievedMemory: RetrievedMemoryContext;
+    useLearnedContext: boolean;
     blockedOnCurrentScreen: string[];
     loopIntervention?: string;
     extraUserNote?: string;
@@ -892,6 +1060,8 @@ export class CursorAgentManager {
     const provider = this.config.provider;
     const model = this.getActiveModel(this.config);
 
+    const isLocal = localModel(provider, this.config.customBaseUrl);
+    const useLearnedContext = isLocal && params.useLearnedContext;
     const uiSummary =
       params.observation.uiElements.length > 0
         ? params.observation.uiElements
@@ -899,7 +1069,9 @@ export class CursorAgentManager {
             .map((el) => {
               const cx = Math.round((el.normX + el.normW / 2) * 1000);
               const cy = Math.round((el.normY + el.normH / 2) * 1000);
-              return `- [${el.id} | ${el.controlType}] "${el.name}" di (x:${cx}, y:${cy})${el.isEnabled ? '' : ' [nonaktif]'}`;
+              const focusTag = el.hasKeyboardFocus ? ' [FOKUS]' : '';
+              const valTag = isLocal && el.value ? ` val="${el.value.slice(0, 48)}"` : '';
+              return `- [${el.id} | ${el.controlType}] "${el.name}"${valTag} di (x:${cx}, y:${cy})${focusTag}${el.isEnabled ? '' : ' [nonaktif]'}`;
             })
             .join('\n')
         : '(Tidak ada elemen UIA terdeteksi — gunakan analisis visual screenshot atau pintasan keyboard deterministik.)';
@@ -914,11 +1086,15 @@ export class CursorAgentManager {
 
     const doctrineBlock = this.memory.buildContextualDoctrine(
       params.observation.activeAppContext,
-      params.prompt
+      params.prompt,
+      useLearnedContext
     );
 
     const varsEntries = Object.entries(params.workingMemory.crossAppVars);
     const workingMemLines: string[] = [
+      ...(params.workingMemory.taskPlan.length > 0
+        ? [`- Rencana Tugas (Goal DAG): ${params.workingMemory.taskPlan.map((p, i) => `${i + 1}) ${p}`).join(' | ')}`]
+        : []),
       `- Sub-tujuan aktif: ${params.workingMemory.currentSubgoal}`,
       `- Milestone terverifikasi (${params.workingMemory.completedMilestones.length}): ${
         params.workingMemory.completedMilestones.length > 0
@@ -932,11 +1108,25 @@ export class CursorAgentManager {
         `- Variabel lintas-app: ${varsEntries.map(([k, v]) => `${k}="${v}"`).join(', ')}`
       );
     }
+    if (isLocal && params.workingMemory.lastClipboardPreview) {
+      workingMemLines.push(
+        `- Isi Clipboard terakhir: "${params.workingMemory.lastClipboardPreview.slice(0, 300)}"`
+      );
+    }
+    if (isLocal && params.workingMemory.lastCommandOutput) {
+      workingMemLines.push(
+        `- Output PowerShell terakhir:
+${params.workingMemory.lastCommandOutput.slice(0, 900)}`
+      );
+    }
 
     const localCtx =
-      params.context && localModel(provider, this.config.customBaseUrl) ? params.context.trim() : '';
+      params.context && isLocal
+        ? params.context.trim()
+        : '';
 
     const sections: string[] = [
+      ...(!isLocal ? ['Profil, hasil belajar, nilai UIA, clipboard dan keluaran PowerShell hanya tersedia untuk model lokal. Jangan meminta isi clipboard.'] : []),
       ...(localCtx ? [localCtx, ''] : []),
       `PERINTAH PENGGUNA: ${params.prompt}`,
       `LANGKAH: ${params.step} dari ${params.maxSteps}`,
@@ -946,7 +1136,7 @@ export class CursorAgentManager {
       doctrineBlock,
     ];
 
-    if (params.retrievedMemory.promptBlock) {
+    if (useLearnedContext && params.retrievedMemory.promptBlock) {
       sections.push('', params.retrievedMemory.promptBlock);
     }
 
@@ -1400,8 +1590,114 @@ export class CursorAgentManager {
   private async executeAction(
     action: CursorAgentAction,
     target: ActiveTarget,
-    signal: AbortSignal
+    signal: AbortSignal,
+    wm?: WorkingMemoryState,
+    uiElements: DesktopUiElementInfo[] = []
   ): Promise<{ note: string; nextTarget: ActiveTarget }> {
+    if (action.action === 'learn_skill') {
+      const name = action.skill_name || action.subgoal || 'Skill Windows Baru';
+      const proc = action.skill_steps?.join(' -> ') || action.lesson_learned || action.thought;
+      await this.memory.teachSkill({
+        appContext: target.label || 'Windows',
+        intent: name,
+        procedureSummary: proc,
+        lesson: action.lesson_learned || action.thought,
+        strategy: action.strategy || 'self_learned',
+      });
+      return { note: `Skill baru dipelajari & disimpan: "${name}"`, nextTarget: target };
+    }
+
+    if (action.action === 'clipboard_read') {
+      const clip = await this.host.controller.getClipboardText();
+      const safe = scrubSensitiveText(clip).slice(0, 1200);
+      if (wm) {
+        wm.lastClipboardPreview = safe || '(clipboard kosong)';
+      }
+      return {
+        note: safe ? `Clipboard terbaca (${safe.length} karakter)` : 'Clipboard saat ini kosong.',
+        nextTarget: target,
+      };
+    }
+
+    if (action.action === 'clipboard_write' && typeof action.text === 'string') {
+      const res = await this.host.controller.setClipboardText(action.text);
+      if (!res.ok) {
+        throw new Error(res.error ?? 'Gagal menyalin ke clipboard.');
+      }
+      if (wm) {
+        wm.lastClipboardPreview = scrubSensitiveText(action.text).slice(0, 400);
+      }
+      return { note: `Teks (${action.text.length} karakter) disalin ke Clipboard.`, nextTarget: target };
+    }
+
+    if (action.action === 'run_command' && action.command) {
+      const safety = classifyPowerShellSafety(action.command);
+      if (safety.level === 'blocked') {
+        throw new Error(`Perintah diblokir Zero-Trust: ${safety.reason}`);
+      }
+      const res = await this.host.controller.runPowerShellCommand(action.command, 6500);
+      const out = scrubSensitiveText(res.stdout || res.stderr || '(tidak ada output)').slice(0, 1500);
+      if (wm) {
+        wm.lastCommandOutput = out;
+      }
+      if (!res.ok) {
+        throw new Error(`PowerShell gagal (kode ${res.exitCode}).`);
+      }
+      return { note: 'PowerShell selesai.', nextTarget: target };
+    }
+
+    if (action.action === 'window_control' && action.window_action) {
+      const mapAct: Record<string, Parameters<DesktopController['controlWindow']>[1]> = {
+        maximize: 'maximize',
+        minimize: 'minimize',
+        restore: 'restore',
+        snap_left: 'snap-left',
+        snap_right: 'snap-right',
+        close: 'close',
+      };
+      const winAct = mapAct[action.window_action] ?? 'maximize';
+      let hwnd = target.kind === 'window' ? target.hwnd : undefined;
+      if (!hwnd && typeof this.host.controller.getForegroundWindow === 'function') {
+        const fg = await this.host.controller.getForegroundWindow().catch(() => null);
+        if (fg && fg.pid !== process.pid) hwnd = fg.hwnd;
+      }
+      if (!hwnd) {
+        throw new Error('Tidak ada jendela Windows aktif yang dapat dikontrol.');
+      }
+      const res = await this.host.controller.controlWindow(hwnd, winAct, target.label);
+      if (!res.ok) {
+        throw new Error(res.error ?? `Gagal menjalankan kontrol jendela: ${action.window_action}`);
+      }
+      return { note: `Jendela diatur: ${action.window_action}`, nextTarget: target };
+    }
+
+    if (action.action === 'batch_actions' && Array.isArray(action.actions) && action.actions.length > 0) {
+      const notes: string[] = [];
+      let curTarget = target;
+      for (const micro of action.actions.slice(0, 4)) {
+        if (signal.aborted) break;
+        const synthetic: CursorAgentAction = {
+          thought: action.thought,
+          action: micro.action,
+          element_id: micro.element_id,
+          x: micro.x,
+          y: micro.y,
+          text: micro.text,
+          key: micro.key,
+          ctrl: micro.ctrl,
+          alt: micro.alt,
+          shift: micro.shift,
+          meta: micro.meta,
+          wait_ms: micro.wait_ms,
+        };
+        const resolvedMicro = this.resolveElementIdCoordinates(synthetic, uiElements);
+        const subRes = await this.executeAction(resolvedMicro, curTarget, signal, wm, uiElements);
+        curTarget = subRes.nextTarget;
+        notes.push(subRes.note);
+        await sleep(micro.action === 'wait' ? 20 : 85, signal);
+      }
+      return { note: `Batch selesai: ${notes.join(' → ')}`, nextTarget: curTarget };
+    }
     if (action.action === 'wait') {
       const ms = action.wait_ms ?? 1000;
       await sleep(ms, signal);
@@ -1431,7 +1727,7 @@ export class CursorAgentManager {
       const queryLower = action.app_target.toLowerCase();
       let matchedWin: DesktopWindowInfo | undefined;
       for (let i = 0; i < 12 && !signal.aborted; i += 1) {
-        await sleep(450, signal);
+        await sleep(220, signal);
         const nowWins = await this.host.controller
           .listWindows({ includeThumbnails: false })
           .catch(() => []);
@@ -1546,6 +1842,32 @@ export class CursorAgentManager {
       }
       return { note: `Scroll ${action.direction ?? 'down'} (${ticks}x)`, nextTarget: target };
     } else if (action.action === 'type_text' && action.text) {
+      if (
+        process.platform === 'win32' &&
+        this.config.fastMode !== false &&
+        (action.text.length >= 45 || action.text.includes('\n')) &&
+        typeof this.host.controller.setClipboardText === 'function'
+      ) {
+        const prevClip = await this.host.controller.getClipboardText().catch(() => '');
+        const setRes = await this.host.controller.setClipboardText(action.text);
+        if (setRes.ok) {
+          const pasteEv = { kind: 'key' as const, key: 'v', ctrl: true, alt: false, shift: false, meta: false };
+          try {
+            const pasteRes = target.kind === 'window' && target.hwnd
+              ? await this.host.controller.dispatchInput(target.hwnd, pasteEv, this.config.keepHostVisible)
+              : await this.host.controller.dispatchScreenInput(pasteEv);
+            await sleep(70, signal);
+            if (pasteRes.ok) {
+              return { note: `Fast-paste (${action.text.length} karakter)`, nextTarget: target };
+            }
+          } finally {
+            // Do not overwrite text the user copied while the paste was running.
+            if (await this.host.controller.getClipboardText().catch(() => null) === action.text) {
+              await this.host.controller.setClipboardText(prevClip).catch(() => {});
+            }
+          }
+        }
+      }
       inputEvent = { kind: 'text', text: action.text };
     } else if (action.action === 'press_key' && action.key) {
       inputEvent = {
@@ -1588,6 +1910,55 @@ export class CursorAgentManager {
     }
 
     if (!request.incognito) {
+      const taught = parseTeachSkillMessage(prompt);
+      if (taught.isTeach && taught.skillName && taught.procedure) {
+        try {
+          await this.memory.teachSkill({
+            appContext: taught.appContext || 'Windows',
+            intent: taught.skillName,
+            procedureSummary: taught.procedure,
+            lesson: `Diajarkan langsung oleh pengguna: ${taught.procedure}`,
+          });
+          this.state = {
+            ...this.state,
+            runId: null,
+            status: 'completed',
+            prompt,
+            finalMessage: `Skill baru berhasil dipelajari & disimpan (${taught.appContext || 'Windows'}): "${taught.skillName}" → ${taught.procedure}`,
+          };
+          this.emitState();
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Gagal menyimpan skill baru.',
+          };
+        }
+      }
+
+      const remembered = parseRememberFactMessage(prompt);
+      if (remembered.isRemember && remembered.fact) {
+        try {
+          await this.memory.rememberFact({
+            topic: remembered.topic || 'Fakta Pengguna',
+            fact: remembered.fact,
+            appContext: 'Windows',
+            source: 'user',
+          });
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : 'Gagal menyimpan fakta.' };
+        }
+        this.state = {
+          ...this.state,
+          runId: null,
+          status: 'completed',
+          prompt,
+          finalMessage: `Fakta berhasil disimpan ke Memori Semantik (Tier 4): "${remembered.fact}"`,
+        };
+        this.emitState();
+        return { ok: true };
+      }
+
       const { lessons, standalone } = analyzeMessage(prompt);
       if (lessons.length) {
         try {
@@ -1664,12 +2035,22 @@ export class CursorAgentManager {
     };
   }
 
-  private syncWorkingMemoryToState(wm: WorkingMemoryState, hintsCount: number): void {
+  private syncWorkingMemoryToState(
+    wm: WorkingMemoryState,
+    hintsCount: number,
+    activeSkills?: string[]
+  ): void {
     this.state.currentSubgoal = wm.currentSubgoal;
     this.state.completedMilestones = [...wm.completedMilestones];
     this.state.crossAppVars = { ...wm.crossAppVars };
     this.state.loopGuardWarnings = wm.loopGuardWarnings;
     this.state.activeMemoryHintsCount = hintsCount;
+    this.state.taskPlan = [...wm.taskPlan];
+    if (activeSkills) {
+      this.state.activeSkills = activeSkills;
+    }
+    this.state.lastClipboardPreview = wm.lastClipboardPreview;
+    this.state.lastCommandOutput = wm.lastCommandOutput;
   }
 
   private async runLoop(
@@ -1680,6 +2061,8 @@ export class CursorAgentManager {
     let extraUserNote = '';
     const wm = createWorkingMemory(runId);
     const memParams = this.memory.getParameters();
+    let learningActive = false;
+    let useLearnedContext = false;
 
     let prevObservation: ObservationSnapshot | null = null;
     let prevStepEntry: CursorAgentStepLog | null = null;
@@ -1688,6 +2071,9 @@ export class CursorAgentManager {
     let retrievedMemory: RetrievedMemoryContext = {
       skills: [],
       episodes: [],
+      facts: [],
+      anchors: [],
+      activeBuiltinSkills: [],
       degradedWarnings: [],
       promptBlock: '',
       totalHints: 0,
@@ -1697,9 +2083,12 @@ export class CursorAgentManager {
     try {
       let context = '';
       const used = new Set<string>();
-      if (!request.incognito && localModel(this.config.provider, this.config.customBaseUrl)) {
+      const learned = request.incognito ? undefined : await this.learner.settings();
+      learningActive = Boolean(learned?.active);
+      const isLocal = localModel(this.config.provider, this.config.customBaseUrl);
+      useLearnedContext = learningActive && isLocal;
+      if (isLocal && learned) {
         const profile = await readMemory(app.getPath('userData'));
-        const learned = await this.learner.settings();
         context = [memoryContext(profile, request.prompt), learnedContext(learned)].join('\n');
       }
       if (signal.aborted || this.activeRunId !== runId) return;
@@ -1741,6 +2130,10 @@ export class CursorAgentManager {
             appChanged ||
             uiCountChanged ||
             prevAction.action === 'type_text' ||
+            prevAction.action === 'clipboard_read' ||
+            prevAction.action === 'clipboard_write' ||
+            prevAction.action === 'run_command' ||
+            prevAction.action === 'learn_skill' ||
             prevAction.action === 'wait';
 
           prevStepEntry.stateChanged = stateChanged;
@@ -1764,8 +2157,34 @@ export class CursorAgentManager {
             ? `${prevStepEntry.resultNote} ${verifyBadge}`
             : verifyBadge;
 
+          // Continuous Observation Learning: learn verified UIA anchors & patterns on EVERY successful step!
+          if (learningActive && stateChanged) {
+            const matchedEl = prevAction.element_id
+              ? prevObservation.uiElements.find(
+                  (el) => el.id.toLowerCase() === prevAction!.element_id!.toLowerCase()
+                )
+              : undefined;
+            if (prevAction.lesson_learned && prevAction.action !== 'ask_user') {
+              void this.memory.recordProceduralSkill({
+                appContext: prevObservation.activeAppContext,
+                intent: prevAction.subgoal || request.prompt,
+                strategy: prevAction.strategy || 'adaptive',
+                procedureSummary: prevStepEntry.summary,
+                lesson: prevAction.lesson_learned,
+                succeeded: true,
+              });
+            }
+            void this.memory.recordObservation({
+              appContext: prevObservation.activeAppContext,
+              action: prevAction,
+              matchedElement: matchedEl,
+              stateChanged,
+              diffPct: visualDiff.diffPct,
+            });
+          }
+
           // If the agent was stuck and THIS new strategy actually changed the screen -> record Tier 2 Recovery Episode!
-          if (hadStuckBefore && stateChanged) {
+          if (learningActive && hadStuckBefore && stateChanged) {
             void this.memory.recordEpisode({
               appContext: prevObservation.activeAppContext,
               intent: request.prompt,
@@ -1784,7 +2203,7 @@ export class CursorAgentManager {
           observation.activeAppContext !== lastRetrievedApp ||
           wm.noChangeStreak >= 1
         ) {
-          retrievedMemory = this.memory.retrieveForContext({
+          retrievedMemory = useLearnedContext ? this.memory.retrieveForContext({
             appContext: observation.activeAppContext,
             intent: request.prompt,
             errorHint:
@@ -1792,7 +2211,11 @@ export class CursorAgentManager {
                 ? `layar tidak berubah setelah ${prevStepEntry?.summary ?? 'aksi'}`
                 : undefined,
             topK: 3,
-          });
+          }) : {
+            ...retrievedMemory,
+            activeBuiltinSkills: selectRelevantWindowsSkills(observation.activeAppContext, request.prompt)
+              .selected.map(skill => skill.name),
+          };
           lastRetrievedApp = observation.activeAppContext;
           for (const sk of retrievedMemory.skills) {
             wm.appliedSkillIds.add(sk.id);
@@ -1801,7 +2224,7 @@ export class CursorAgentManager {
 
         this.state.currentTargetLabel = observation.targetLabel;
         this.state.stepCount = step;
-        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
+        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills);
         this.emitState();
 
         // ── Rolling Context Window (MEMORY.md §4.3) ──
@@ -1836,6 +2259,7 @@ export class CursorAgentManager {
             historyText: recentHistory,
             workingMemory: wm,
             retrievedMemory,
+            useLearnedContext,
             blockedOnCurrentScreen,
             loopIntervention,
             extraUserNote: attempt === 0 ? extraUserNote || undefined : undefined,
@@ -1864,7 +2288,7 @@ export class CursorAgentManager {
           loopGuarded = true;
           wm.loopGuardWarnings += 1;
           lastBlockedTrigger = guard.reason ?? formatActionSummary(resolved);
-          this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
+          this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills);
           this.emitState();
 
           if (guard.shouldEscalateHitl || attempt === 2) {
@@ -1890,8 +2314,19 @@ export class CursorAgentManager {
         }
 
         // ── Update Tier 1 Working Memory from model cognition ──
+        if (proposed.plan && proposed.plan.length > 0) {
+          wm.taskPlan = proposed.plan;
+        }
         if (proposed.subgoal) {
           wm.currentSubgoal = proposed.subgoal;
+        }
+        if (learningActive && proposed.observed_fact) {
+          void this.memory.rememberFact({
+            topic: wm.currentSubgoal || observation.activeAppContext,
+            fact: proposed.observed_fact,
+            appContext: observation.activeAppContext,
+            source: 'observation',
+          });
         }
         if (
           proposed.milestone_completed &&
@@ -1908,17 +2343,7 @@ export class CursorAgentManager {
             wm.crossAppVars[proposed.remember_key] = safeVal;
           }
         }
-        if (proposed.lesson_learned) {
-          void this.memory.recordProceduralSkill({
-            appContext: observation.activeAppContext,
-            intent: wm.currentSubgoal || request.prompt,
-            strategy: proposed.strategy || 'adaptive',
-            procedureSummary: formatActionSummary(proposed),
-            lesson: proposed.lesson_learned,
-            succeeded: true,
-          });
-        }
-        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints);
+        this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills);
 
         const summary = formatActionSummary(proposed);
         const stepEntry: CursorAgentStepLog = {
@@ -1946,11 +2371,12 @@ export class CursorAgentManager {
           this.state.finalMessage = proposed.message || proposed.thought || 'Tugas selesai.';
           // Selective Write Gate: record verified successful procedure into Tier 3 Memory
           const verifiedTrail = this.state.steps
-            .filter((s) => s.status === 'executed' && s.stateChanged !== false)
+            .filter((s) => s.status === 'executed' && s.stateChanged === true &&
+              !['ask_user', 'learn_skill', 'clipboard_read', 'clipboard_write', 'run_command', 'type_text'].includes(s.action.action))
             .slice(-6)
             .map((s) => s.summary)
             .join(' -> ');
-          if (!request.incognito && verifiedTrail) {
+          if (learningActive && verifiedTrail) {
             await this.memory.recordProceduralSkill({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -1960,7 +2386,7 @@ export class CursorAgentManager {
               succeeded: true,
             });
           }
-          if (!request.incognito) {
+          if (useLearnedContext) {
             await this.memory.recordSkillFeedback(wm.appliedSkillIds, true);
           }
           this.activeRunId = null;
@@ -1990,14 +2416,14 @@ export class CursorAgentManager {
             ? `Jawaban pengguna: ${decision.userReply}`
             : 'Disetujui pengguna.';
           let personalLessonsCount = 0;
-          if (!request.incognito && decision.userReply) {
+          if (learningActive && decision.userReply) {
             const { lessons } = analyzeMessage(decision.userReply);
             personalLessonsCount = lessons.length;
             if (lessons.length) void this.learner.learn(lessons).catch(() => {});
           }
           extraUserNote = decision.userReply || 'Pengguna menyetujui untuk melanjutkan.';
           // Record operational human corrections as Tier 2 episodes (keep personal preferences local-only).
-          if (!request.incognito && decision.userReply && personalLessonsCount === 0) {
+          if (learningActive && decision.userReply && personalLessonsCount === 0) {
             void this.memory.recordEpisode({
               appContext: observation.activeAppContext,
               intent: request.prompt,
@@ -2016,9 +2442,24 @@ export class CursorAgentManager {
           continue;
         }
 
-        if (this.config.requireApproval) {
+        if (!learningActive && proposed.action === 'learn_skill') {
+          throw new Error('Pembelajaran otomatis tidak aktif. Skill tidak disimpan.');
+        }
+        const safety = proposed.action === 'run_command' ? classifyPowerShellSafety(proposed.command ?? '') : undefined;
+        if (safety?.level === 'blocked') throw new Error(safety.reason);
+        const commandNeedsHitl = safety?.level === 'needs_approval';
+
+        const requiresConfirmation = commandNeedsHitl ||
+          proposed.action === 'clipboard_read' ||
+          (proposed.action === 'window_control' && proposed.window_action === 'close') ||
+          (proposed.action === 'launch_app' && Boolean(proposed.app_args));
+        if (this.config.requireApproval || requiresConfirmation) {
           this.state.pendingAction = proposed;
-          this.state.pendingSummary = summary;
+          this.state.pendingSummary = proposed.action === 'run_command'
+            ? 'PowerShell: ' + proposed.command
+            : proposed.action === 'launch_app' && proposed.app_args
+              ? summary + ' ' + proposed.app_args
+              : summary;
           this.setStatus('waiting-approval');
 
           const decision = await this.waitForUserDecision(signal);
@@ -2037,12 +2478,12 @@ export class CursorAgentManager {
         this.host.beforeAction?.();
         let execResult: Awaited<ReturnType<CursorAgentManager['executeAction']>>;
         try {
-          execResult = await this.executeAction(proposed, target, signal);
+          execResult = await this.executeAction(proposed, target, signal, wm, observation.uiElements);
         } finally {
           this.host.afterAction?.();
         }
         target = execResult.nextTarget;
-        if (!request.incognito && !signal.aborted && target.processName &&
+        if (learningActive && !signal.aborted && target.processName &&
             (proposed.action === 'launch_app' || proposed.action === 'switch_window') &&
             !used.has(target.processName)) {
           used.add(target.processName);
@@ -2059,15 +2500,24 @@ export class CursorAgentManager {
 
         // Enforce minimum render-settle delay after clicks/keys/switches so the next screenshot
         // does not capture a stale pre-animation frame and trigger repeat clicks.
+        const isFastAction =
+          proposed.action === 'clipboard_read' ||
+          proposed.action === 'clipboard_write' ||
+          proposed.action === 'run_command' ||
+          proposed.action === 'learn_skill' ||
+          proposed.action === 'press_key' ||
+          proposed.action === 'type_text';
         const settleDelayMs =
           proposed.action === 'wait'
             ? this.config.stepDelayMs
-            : Math.max(this.config.stepDelayMs, 240);
+            : this.config.fastMode !== false && isFastAction
+            ? Math.min(this.config.stepDelayMs, 140)
+            : Math.max(this.config.stepDelayMs, 180);
         await sleep(settleDelayMs, signal);
       }
 
       if (!signal.aborted && this.activeRunId === runId) {
-        await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
+        if (useLearnedContext) await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
         this.activeRunId = null;
         this.unregisterEmergencyShortcut();
         this.state.finalMessage = `Mencapai batas maksimum ${this.config.maxSteps} langkah.`;
@@ -2077,7 +2527,7 @@ export class CursorAgentManager {
       if (signal.aborted || this.activeRunId !== runId) {
         return;
       }
-      await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
+      if (useLearnedContext) await this.memory.recordSkillFeedback(wm.appliedSkillIds, false);
       const message = error instanceof Error ? error.message : 'Terjadi kesalahan pada Agen Kursor.';
       const last = this.state.steps[this.state.steps.length - 1];
       if (last && last.status === 'pending') {

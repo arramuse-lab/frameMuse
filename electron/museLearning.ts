@@ -6,9 +6,15 @@ import type { LearningChange, MuseLearning, MuseLesson } from './types';
 // titles, model-produced arguments, screenshots or a chronological activity log.
 const applications = new Map(Object.entries({
   notepad: 'Notepad', winword: 'Word', excel: 'Excel', powerpnt: 'PowerPoint',
+  outlook: 'Outlook', olk: 'Outlook', onenote: 'OneNote', explorer: 'File Explorer',
   capcut: 'CapCut', vmix: 'vMix', obs64: 'OBS', chrome: 'Chrome', firefox: 'Firefox',
-  msedge: 'Edge', code: 'VS Code', photoshop: 'Photoshop', resolve: 'DaVinci Resolve',
+  msedge: 'Edge', brave: 'Brave', code: 'VS Code', cursor: 'Cursor',
+  windowsterminal: 'Terminal', wt: 'Terminal', powershell: 'PowerShell', cmd: 'CMD',
+  photoshop: 'Photoshop', resolve: 'DaVinci Resolve', premiere: 'Premiere Pro', blender: 'Blender',
   calc: 'Kalkulator', calculatorapp: 'Kalkulator', mspaint: 'Paint', figma: 'Figma',
+  whatsapp: 'WhatsApp', telegram: 'Telegram', discord: 'Discord', slack: 'Slack',
+  'ms-teams': 'Teams', teams: 'Teams', zoom: 'Zoom', spotify: 'Spotify', vlc: 'VLC',
+  soffice: 'LibreOffice', taskmgr: 'Task Manager', snippingtool: 'Snipping Tool',
 }));
 
 const sensitive = /(?:password|passphrase|sandi|rahasia|secret|api[ _-]?key|token|kredensial|kartu kredit|rekening|alamat|telepon|nomor|jangan (?:di)?(?:simpan|ingat|catat)|\b(?:pin|otp|nik|cvv|iban|bank|private|incognito|email)\b|\d{4}|(?:\d\D{0,3}){6}|[\w-]{26,}|[@:/\\=]|https?|www\.)/i;

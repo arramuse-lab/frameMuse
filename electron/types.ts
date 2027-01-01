@@ -117,6 +117,8 @@ export type DesktopWindowAction =
   | 'maximize'
   | 'restore'
   | 'restore-silent'
+  | 'snap-left'
+  | 'snap-right'
   | 'close'
   | 'kill';
 
@@ -130,6 +132,8 @@ export interface DesktopUiElementInfo {
   normW: number;
   normH: number;
   isEnabled: boolean;
+  value?: string;
+  hasKeyboardFocus?: boolean;
 }
 
 export interface WindowBounds {
@@ -325,9 +329,21 @@ export interface FrameMuseBridge {
   getAgentMemorySnapshot: () => Promise<AgentMemorySnapshot>;
   saveAgentMemoryMarkdown: (markdown: string) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
   resetAgentMemoryMarkdown: () => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
-  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode'; id: string }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }>;
+  deleteAgentMemoryItem: (payload: { kind: 'skill' | 'episode' | 'fact'; id: string }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }>;
   consolidateAgentMemory: () => Promise<{ ok: boolean; promoted: number; decayed: number; snapshot?: AgentMemorySnapshot }>;
   clearAgentLearnedMemory: () => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot }>;
+  teachAgentSkill: (payload: {
+    appContext: string;
+    intent: string;
+    procedureSummary: string;
+    lesson?: string;
+  }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
+  rememberAgentFact: (payload: {
+    topic: string;
+    fact: string;
+    appContext?: string;
+  }) => Promise<{ ok: boolean; snapshot?: AgentMemorySnapshot; error?: string }>;
+  listWindowsSkills: () => Promise<WindowsSkillDefinition[]>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -368,6 +384,12 @@ export type CursorAgentActionType =
   | 'launch_app'
   | 'switch_window'
   | 'open_url'
+  | 'batch_actions'
+  | 'clipboard_read'
+  | 'clipboard_write'
+  | 'run_command'
+  | 'window_control'
+  | 'learn_skill'
   | 'wait'
   | 'ask_user'
   | 'done';
@@ -377,8 +399,24 @@ export type CursorAgentStrategy =
   | 'uia_control'
   | 'visual_gui'
   | 'app_switch'
+  | 'shell_automation'
+  | 'batch_macro'
   | 'recovery'
   | 'hitl';
+
+export interface CursorAgentMicroAction {
+  action: 'click' | 'double_click' | 'right_click' | 'type_text' | 'press_key' | 'wait';
+  element_id?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  key?: string;
+  ctrl?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  meta?: boolean;
+  wait_ms?: number;
+}
 
 export interface CursorAgentAction {
   thought: string;
@@ -416,6 +454,19 @@ export interface CursorAgentAction {
   /** Optional cross-app scratchpad variable key/value (Tier 1 Variable Registry). */
   remember_key?: string;
   remember_value?: string;
+  /** Multi-step deterministic micro-actions executed atomically in a single turn (max 4). */
+  actions?: CursorAgentMicroAction[];
+  /** PowerShell read/automation command for run_command. */
+  command?: string;
+  /** Native Windows window action for window_control. */
+  window_action?: 'maximize' | 'minimize' | 'restore' | 'snap_left' | 'snap_right' | 'close';
+  /** Decomposed step-by-step Goal DAG plan created/updated by the agent. */
+  plan?: string[];
+  /** Durable environment/workflow fact observed on screen to persist in Tier 4 Semantic Memory. */
+  observed_fact?: string;
+  /** Skill title & procedure when agent explicitly invokes learn_skill. */
+  skill_name?: string;
+  skill_steps?: string[];
 }
 
 export interface CursorAgentConfigPublic {
@@ -434,6 +485,7 @@ export interface CursorAgentConfigPublic {
   stepDelayMs: number;
   requireApproval: boolean;
   keepHostVisible: boolean;
+  fastMode?: boolean;
 }
 
 export interface CursorAgentConfigUpdate {
@@ -452,6 +504,7 @@ export interface CursorAgentConfigUpdate {
   stepDelayMs?: number;
   requireApproval?: boolean;
   keepHostVisible?: boolean;
+  fastMode?: boolean;
 }
 
 export interface CursorAgentStepLog {
@@ -509,6 +562,10 @@ export interface CursorAgentStateSnapshot {
   crossAppVars?: Record<string, string>;
   loopGuardWarnings?: number;
   activeMemoryHintsCount?: number;
+  taskPlan?: string[];
+  activeSkills?: string[];
+  lastClipboardPreview?: string;
+  lastCommandOutput?: string;
 }
 
 // ── 6-Tier Adaptive Agent Memory (MEMORY.md Runtime) ────────────────────────
@@ -558,11 +615,50 @@ export interface AgentMemoryParameters {
   decayDays: number;
 }
 
+export interface AgentMemoryFact {
+  id: string;
+  topic: string;
+  fact: string;
+  appContext: string;
+  source: 'user' | 'observation';
+  confidence: number;
+  reinforcementCount: number;
+  createdAt: number;
+  lastVerifiedAt: number;
+}
+
+export interface AgentObservedAnchor {
+  id: string;
+  appContext: string;
+  elementName: string;
+  automationId?: string;
+  controlType: string;
+  normX: number;
+  normY: number;
+  successCount: number;
+  lastVerifiedAt: number;
+}
+
+export interface WindowsSkillDefinition {
+  id: string;
+  name: string;
+  category: 'os' | 'browser' | 'office' | 'communication' | 'dev' | 'utility' | 'creative' | 'automation' | 'recovery';
+  appPatterns: string[];
+  intentKeywords: string[];
+  shortcuts: string[];
+  procedure: string[];
+  pitfalls: string[];
+  source: 'builtin' | 'learned';
+}
+
 export interface AgentMemorySnapshot {
   parameters: AgentMemoryParameters;
   memoryMarkdown: string;
   skills: AgentMemorySkill[];
   episodes: AgentMemoryEpisode[];
+  facts?: AgentMemoryFact[];
+  anchors?: AgentObservedAnchor[];
+  builtinSkillsCount?: number;
   totalRunsLearned: number;
   lastConsolidatedAt?: number;
 }
