@@ -107,6 +107,8 @@ import type {
   CursorAgentStepLog,
   CursorAgentStrategy,
   DailyTaskBlueprint,
+  DesktopCursorState,
+  DesktopPopupNotice,
   DesktopUiElementInfo,
   DesktopWindowInfo,
 } from './types';
@@ -174,6 +176,9 @@ interface ObservationSnapshot {
   openWindows: DesktopWindowInfo[];
   domPromptBlock?: string;
   setOfMark?: SetOfMarkElement[];
+  cursor?: DesktopCursorState;
+  popups?: DesktopPopupNotice[];
+  captureMs?: number;
 }
 
 const DEFAULT_CONFIG: PersistedAgentConfig = {
@@ -1318,9 +1323,52 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       `LANGKAH: ${params.step} dari ${params.maxSteps}`,
       `TARGET AKTIF: ${params.observation.targetLabel} (mode: ${params.observation.targetKind})`,
       `KONTEKS APLIKASI FOREGROUND (Tier 0): ${params.observation.activeAppContext} [digest:${params.observation.visualFingerprint.digest}]`,
-      '',
-      doctrineBlock,
     ];
+
+    if (params.observation.cursor) {
+      const c = params.observation.cursor;
+      sections.push(
+        `POSISI KURSOR LIVE: (${c.x}, ${c.y}) px | normalisasi (${c.normX}, ${c.normY})/1000 pada layar ${c.screenWidth}x${c.screenHeight}${
+          c.hoveredElement ? ` | Di atas elemen: ${c.hoveredElement}` : ''
+        }`
+      );
+    }
+
+    if (params.observation.popups && params.observation.popups.length > 0) {
+      const popupLines: string[] = [
+        '⚠️ POPUP / DIALOG / NOTIFIKASI WINDOWS TERDETEKSI (PRIORITAS TINGGI — BACA SEBELUM KLIK!):',
+      ];
+      for (const pop of params.observation.popups.slice(0, 3)) {
+        const kindLabel =
+          pop.kind === 'modal_dialog'
+            ? 'DIALOG MODAL (MEMBLOKIR JENDELA)'
+            : pop.kind === 'toast_notification'
+            ? 'NOTIFIKASI TOAST WINDOWS'
+            : 'POPUP JENDELA';
+        popupLines.push(
+          `- [${kindLabel}] "${pop.title}" (${pop.processName || 'Windows'})`
+        );
+        if (pop.messageText) {
+          popupLines.push(`  Isi Pesan: ${pop.messageText.slice(0, 420)}`);
+        }
+        if (pop.buttons.length > 0) {
+          const btns = pop.buttons
+            .slice(0, 8)
+            .map(
+              (b) =>
+                `[${b.id}] ${b.controlType} "${b.name}" @(${Math.round((b.normX + b.normW / 2) * 1000)}, ${Math.round((b.normY + b.normH / 2) * 1000)})`
+            )
+            .join(' | ');
+          popupLines.push(`  Tombol Interaktif: ${btns}`);
+        }
+      }
+      popupLines.push(
+        '  INSTRUKSI POPUP: Jika ada DIALOG MODAL di atas, jangan klik area di belakangnya! Tangani popup terlebih dahulu via `element_id: "popup-N"` atau `press_key` (`Enter`/`Escape`), atau panggil `ask_user` jika pesan meminta keputusan/peringatan penting.'
+      );
+      sections.push('', ...popupLines);
+    }
+
+    sections.push('', doctrineBlock);
 
     if (params.dailyBlueprint?.promptBlock) {
       sections.push('', params.dailyBlueprint.promptBlock);
@@ -1521,6 +1569,41 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     return parseAgentActionJson(rawText);
   }
 
+  private compressJpegBase64ForVision(
+    jpegBase64: string,
+    contextTag: string
+  ): {
+    jpegBase64: string;
+    thumbnailDataUrl: string;
+    visualFingerprint: VisualFingerprint;
+  } {
+    const img = nativeImage.createFromBuffer(Buffer.from(jpegBase64, 'base64'));
+    if (img.isEmpty()) {
+      return {
+        jpegBase64,
+        thumbnailDataUrl: `data:image/jpeg;base64,${jpegBase64}`,
+        visualFingerprint: computeFallbackVisualFingerprint(jpegBase64, contextTag),
+      };
+    }
+    const thumb = img.resize({ width: 320, quality: 'good' }).toJPEG(58);
+    let visualFingerprint: VisualFingerprint;
+    try {
+      const small = img.resize({ width: 16, height: 16, quality: 'good' });
+      const bitmap = typeof small.toBitmap === 'function' ? small.toBitmap() : null;
+      visualFingerprint =
+        bitmap && bitmap.length >= 256 * 4
+          ? computeVisualFingerprintFromBitmap(bitmap, contextTag)
+          : computeFallbackVisualFingerprint(jpegBase64, contextTag);
+    } catch {
+      visualFingerprint = computeFallbackVisualFingerprint(jpegBase64, contextTag);
+    }
+    return {
+      jpegBase64,
+      thumbnailDataUrl: `data:image/jpeg;base64,${thumb.toString('base64')}`,
+      visualFingerprint,
+    };
+  }
+
   private compressPngBase64ToJpeg(
     pngBase64: string,
     contextTag: string
@@ -1542,8 +1625,8 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       size.width > 1280
         ? img.resize({ width: 1280, quality: 'good' })
         : img;
-    const jpegBuf = resized.toJPEG(78);
-    const thumb = img.resize({ width: 320, quality: 'good' }).toJPEG(62);
+    const jpegBuf = resized.toJPEG(74);
+    const thumb = img.resize({ width: 320, quality: 'good' }).toJPEG(58);
     let visualFingerprint: VisualFingerprint;
     try {
       const small = img.resize({ width: 16, height: 16, quality: 'good' });
@@ -1617,51 +1700,23 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
   }
 
   private async observeTarget(target: ActiveTarget): Promise<ObservationSnapshot> {
-    const [openWindows, fgWin] = await Promise.all([
-      this.host.controller.listWindows({ includeThumbnails: false }).catch(() => []),
-      typeof this.host.controller.getForegroundWindow === 'function'
-        ? this.host.controller.getForegroundWindow().catch(() => null)
-        : Promise.resolve(null),
-    ]);
-
-    if (target.kind === 'window' && target.hwnd) {
-      const liveWin = openWindows.find((w) => w.hwnd === target.hwnd);
-      if (liveWin) {
-        if (liveWin.isMinimized) {
-          await this.host.controller.controlWindow(target.hwnd, 'restore-silent', liveWin.title);
-          await sleep(120);
-        }
-        const [pngBase64, uiElements] = await Promise.all([
-          this.host.controller.captureWindowPngBase64(target.hwnd, 1280),
-          this.host.controller.inspectUiElements(target.hwnd, 90),
-        ]);
-        if (pngBase64) {
-          const activeAppContext = `${liveWin.processName || 'App'} — ${liveWin.title}`;
-          const { jpegBase64, thumbnailDataUrl, visualFingerprint } =
-            this.compressPngBase64ToJpeg(pngBase64, activeAppContext);
-          return {
-            jpegBase64,
-            thumbnailDataUrl,
-            targetLabel: activeAppContext,
-            targetKind: 'window',
-            activeAppContext,
-            visualFingerprint,
-            uiElements,
-            openWindows,
-          };
-        }
-      }
-    }
+    const observeStarted = Date.now();
 
     if (target.kind === 'webcontents' && typeof target.webContentsId === 'number') {
       const wc = webContents.fromId(target.webContentsId);
       if (wc && !wc.isDestroyed()) {
-        const image = await wc.capturePage();
+        const [image, openWindows, cursor] = await Promise.all([
+          wc.capturePage(),
+          this.host.controller.listWindows({ includeThumbnails: false }).catch(() => []),
+          typeof this.host.controller.getCursorState === 'function'
+            ? this.host.controller.getCursorState().catch(() => null)
+            : Promise.resolve(null),
+        ]);
         if (!image.isEmpty()) {
           const size = image.getSize();
           const resized = size.width > 1280 ? image.resize({ width: 1280, quality: 'good' }) : image;
-          const jpegBase64 = resized.toJPEG(78).toString('base64');
-          const thumb = image.resize({ width: 320, quality: 'good' }).toJPEG(62).toString('base64');
+          const jpegBase64 = resized.toJPEG(74).toString('base64');
+          const thumb = image.resize({ width: 320, quality: 'good' }).toJPEG(58).toString('base64');
           const activeAppContext = `Tab Web: ${wc.getTitle() || wc.getURL()}`;
           const domInspect = await inspectWebContentsDom(wc, 45);
           let visualFingerprint: VisualFingerprint;
@@ -1685,6 +1740,118 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             uiElements: [],
             openWindows,
             domPromptBlock: domInspect.promptBlock,
+            cursor: cursor ?? undefined,
+            popups: [],
+            captureMs: Math.max(1, Date.now() - observeStarted),
+          };
+        }
+      }
+    }
+
+    // ── Single-Roundtrip Fast Path (Direct JPEG + Live Cursor + Windows Popups + UIA) ──
+    if (typeof this.host.controller.observeDesktopFast === 'function') {
+      const wantWidth = this.config.fastMode !== false || this.config.turboMode ? 1024 : 1280;
+      const wantQuality = this.config.fastMode !== false || this.config.turboMode ? 70 : 78;
+      let fast: Awaited<ReturnType<DesktopController['observeDesktopFast']>> = null;
+      await this.host.beforeScreenCapture?.();
+      try {
+        fast = await this.host.controller.observeDesktopFast({
+          targetHwnd: target.kind === 'window' ? target.hwnd : undefined,
+          maxWidth: wantWidth,
+          quality: wantQuality,
+          maxNodes: 75,
+        });
+      } finally {
+        this.host.afterScreenCapture?.();
+      }
+      if (fast && fast.jpegBase64) {
+        const matchedWin =
+          target.kind === 'window' && target.hwnd
+            ? fast.openWindows.find((w) => w.hwnd === target.hwnd)
+            : undefined;
+        const activeWin =
+          fast.foreground &&
+          fast.foreground.pid !== process.pid &&
+          fast.foreground.bounds.width >= 60 &&
+          fast.foreground.bounds.height >= 40
+            ? fast.foreground
+            : null;
+        const activeAppContext =
+          !fast.capturedFullScreen && matchedWin
+            ? `${matchedWin.processName || 'App'} — ${matchedWin.title}`
+            : activeWin
+            ? `${activeWin.processName || 'Windows'} — ${activeWin.title || 'Aktif'}`
+            : matchedWin
+            ? `${matchedWin.processName || 'App'} — ${matchedWin.title}`
+            : 'Layar Penuh Windows';
+
+        const popupSuffix =
+          fast.popups.length > 0 ? `|popups:${fast.popups.map((p) => p.title).join(',')}` : '';
+        const { jpegBase64, thumbnailDataUrl, visualFingerprint } =
+          this.compressJpegBase64ForVision(fast.jpegBase64, `${activeAppContext}${popupSuffix}`);
+
+        const effectiveKind: ActiveTarget['kind'] = fast.capturedFullScreen ? 'screen' : 'window';
+        const targetLabel =
+          effectiveKind === 'window'
+            ? activeAppContext
+            : activeWin
+            ? `Layar Penuh (${activeWin.processName || activeWin.title})`
+            : 'Layar Penuh Windows';
+
+        return {
+          jpegBase64,
+          thumbnailDataUrl,
+          targetLabel,
+          targetKind: effectiveKind,
+          activeAppContext,
+          visualFingerprint,
+          uiElements: fast.uiElements,
+          openWindows: fast.openWindows,
+          cursor: fast.cursor ?? undefined,
+          popups: fast.popups,
+          captureMs: Math.max(1, Date.now() - observeStarted),
+        };
+      }
+    }
+
+    // ── Legacy / Mocked Fallback Path (preserves compatibility with lightweight test harnesses) ──
+    const [openWindows, fgWin, cursor] = await Promise.all([
+      this.host.controller.listWindows({ includeThumbnails: false }).catch(() => []),
+      typeof this.host.controller.getForegroundWindow === 'function'
+        ? this.host.controller.getForegroundWindow().catch(() => null)
+        : Promise.resolve(null),
+      typeof this.host.controller.getCursorState === 'function'
+        ? this.host.controller.getCursorState().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (target.kind === 'window' && target.hwnd) {
+      const liveWin = openWindows.find((w) => w.hwnd === target.hwnd);
+      if (liveWin) {
+        if (liveWin.isMinimized) {
+          await this.host.controller.controlWindow(target.hwnd, 'restore-silent', liveWin.title);
+          await sleep(80);
+        }
+        const [pngBase64, uiElements] = await Promise.all([
+          this.host.controller.captureWindowPngBase64(target.hwnd, 1024),
+          this.host.controller.inspectUiElements(target.hwnd, 80),
+        ]);
+        if (pngBase64) {
+          const activeAppContext = `${liveWin.processName || 'App'} — ${liveWin.title}`;
+          const { jpegBase64, thumbnailDataUrl, visualFingerprint } =
+            this.compressPngBase64ToJpeg(pngBase64, activeAppContext);
+          return {
+            jpegBase64,
+            thumbnailDataUrl,
+            targetLabel: activeAppContext,
+            targetKind: 'window',
+            activeAppContext,
+            visualFingerprint,
+            uiElements,
+            openWindows,
+            cursor: cursor ?? undefined,
+            popups: [],
+            captureMs: Math.max(1, Date.now() - observeStarted),
           };
         }
       }
@@ -1694,7 +1861,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     let screenPng: string | null = null;
     await this.host.beforeScreenCapture?.();
     try {
-      screenPng = await this.host.controller.captureScreenPngBase64(1280);
+      screenPng = await this.host.controller.captureScreenPngBase64(1024);
     } finally {
       this.host.afterScreenCapture?.();
     }
@@ -1747,6 +1914,9 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       visualFingerprint,
       uiElements: projectedUi,
       openWindows,
+      cursor: cursor ?? undefined,
+      popups: [],
+      captureMs: Math.max(1, Date.now() - observeStarted),
     };
   }
 
@@ -1828,7 +1998,9 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     target: ActiveTarget,
     signal: AbortSignal,
     wm?: WorkingMemoryState,
-    uiElements: DesktopUiElementInfo[] = []
+    uiElements: DesktopUiElementInfo[] = [],
+    popups: DesktopPopupNotice[] = [],
+    forceScreenCoords = false
   ): Promise<{ note: string; nextTarget: ActiveTarget }> {
     if (action.action === 'dom_action') {
       if (target.kind !== 'webcontents' || !target.webContentsId) {
@@ -1950,8 +2122,16 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           meta: micro.meta,
           wait_ms: micro.wait_ms,
         };
-        const resolvedMicro = this.resolveElementIdCoordinates(synthetic, uiElements);
-        const subRes = await this.executeAction(resolvedMicro, curTarget, signal, wm, uiElements);
+        const resolvedMicro = this.resolveElementIdCoordinates(synthetic, uiElements, popups);
+        const subRes = await this.executeAction(
+          resolvedMicro,
+          curTarget,
+          signal,
+          wm,
+          uiElements,
+          popups,
+          forceScreenCoords
+        );
         curTarget = subRes.nextTarget;
         notes.push(subRes.note);
         await sleep(micro.action === 'wait' ? 20 : this.config.turboMode ? 35 : 85, signal);
@@ -2050,7 +2230,12 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
     }
 
     // Input actions (click, double_click, right_click, move, drag, scroll, type_text, press_key)
-    if (target.kind === 'webcontents' && typeof target.webContentsId === 'number') {
+    const isPopupButtonAction = Boolean(
+      action.element_id && action.element_id.toLowerCase().startsWith('popup-')
+    );
+    const useScreenDispatch = forceScreenCoords || isPopupButtonAction;
+
+    if (!useScreenDispatch && target.kind === 'webcontents' && typeof target.webContentsId === 'number') {
       const wc = webContents.fromId(target.webContentsId);
       if (wc && !wc.isDestroyed()) {
         const note = await this.dispatchWebContentsAction(wc, action);
@@ -2084,7 +2269,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         normY,
         toNormX,
         toNormY,
-        steps: 12,
+        steps: 10,
       };
     } else if (action.action === 'scroll') {
       const ticks = action.amount ?? 3;
@@ -2092,13 +2277,13 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
       for (let t = 0; t < ticks; t += 1) {
         const ev = { kind: 'wheel' as const, normX, normY, deltaY };
         const res =
-          target.kind === 'window' && target.hwnd
+          !useScreenDispatch && target.kind === 'window' && target.hwnd
             ? await this.host.controller.dispatchInput(target.hwnd, ev, this.config.keepHostVisible)
             : await this.host.controller.dispatchScreenInput(ev);
         if (!res.ok) {
           throw new Error(res.error ?? 'Gagal melakukan scroll.');
         }
-        await sleep(60, signal);
+        await sleep(40, signal);
       }
       return { note: `Scroll ${action.direction ?? 'down'} (${ticks}x)`, nextTarget: target };
     } else if (action.action === 'type_text' && action.text) {
@@ -2112,10 +2297,10 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         if (setRes.ok) {
           const pasteEv = { kind: 'key' as const, key: 'v', ctrl: true, alt: false, shift: false, meta: false };
           const pasteRes =
-            target.kind === 'window' && target.hwnd
+            !useScreenDispatch && target.kind === 'window' && target.hwnd
               ? await this.host.controller.dispatchInput(target.hwnd, pasteEv, this.config.keepHostVisible)
               : await this.host.controller.dispatchScreenInput(pasteEv);
-          await sleep(70, signal);
+          await sleep(60, signal);
           if (prevClip) {
             void this.host.controller.setClipboardText(prevClip).catch(() => {});
           }
@@ -2138,7 +2323,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
 
     if (inputEvent) {
       const res =
-        target.kind === 'window' && target.hwnd
+        !useScreenDispatch && target.kind === 'window' && target.hwnd
           ? await this.host.controller.dispatchInput(
               target.hwnd,
               inputEvent,
@@ -2396,21 +2581,37 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
 
   private resolveElementIdCoordinates(
     action: CursorAgentAction,
-    uiElements: DesktopUiElementInfo[]
+    uiElements: DesktopUiElementInfo[],
+    popups: DesktopPopupNotice[] = []
   ): CursorAgentAction {
-    if (!action.element_id || uiElements.length === 0) {
+    if (!action.element_id) {
+      return action;
+    }
+    const popupButtons = popups.flatMap((p) => p.buttons);
+    const idLower = action.element_id.toLowerCase();
+
+    // Exact popup button match (always screen-normalized 0..1 top-left + size)
+    const popupEl = popupButtons.find((b) => b.id.toLowerCase() === idLower);
+    if (popupEl) {
+      return {
+        ...action,
+        x: clamp1000((popupEl.normX + popupEl.normW / 2) * 1000),
+        y: clamp1000((popupEl.normY + popupEl.normH / 2) * 1000),
+      };
+    }
+
+    const combinedPool = popupButtons.length > 0 ? [...popupButtons, ...uiElements] : uiElements;
+    if (combinedPool.length === 0) {
       return action;
     }
     const som = buildSetOfMarkIndex(uiElements, 80);
-    const markMatch = resolveSetOfMarkTarget(som.marks, action.element_id!);
+    const markMatch = resolveSetOfMarkTarget(som.marks, action.element_id);
     if (markMatch) {
       return { ...action, x: markMatch.centerX, y: markMatch.centerY };
     }
-    const targetEl = uiElements.find(
-      (el) => el.id.toLowerCase() === action.element_id!.toLowerCase()
-    );
+    const targetEl = uiElements.find((el) => el.id.toLowerCase() === idLower);
     if (!targetEl) {
-      const healed = healStaleUiTarget(action, uiElements);
+      const healed = healStaleUiTarget(action, combinedPool);
       if (healed) {
         return {
           ...action,
@@ -2599,17 +2800,37 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             observation.activeAppContext.toLowerCase();
           const uiCountChanged =
             Math.abs(prevObservation.uiElements.length - observation.uiElements.length) >= 3;
+          const prevPopupSig = (prevObservation.popups ?? [])
+            .map((p) => `${p.hwnd}:${p.title}:${p.buttons.length}`)
+            .join('|');
+          const nextPopupSig = (observation.popups ?? [])
+            .map((p) => `${p.hwnd}:${p.title}:${p.buttons.length}`)
+            .join('|');
+          const popupChanged = prevPopupSig !== nextPopupSig;
+          const extractFocusedValues = (els: DesktopUiElementInfo[]) =>
+            els
+              .filter((e) => e.hasKeyboardFocus || e.controlType === 'Edit' || e.controlType === 'Document')
+              .map((e) => `${e.id}:${e.value ?? ''}`)
+              .join('|');
+          const focusedValueChanged =
+            extractFocusedValues(prevObservation.uiElements) !==
+            extractFocusedValues(observation.uiElements);
+
+          const typeTextVerified =
+            prevAction.action === 'type_text' &&
+            (focusedValueChanged || visualDiff.diffPct >= 0.35);
+
           const stateChanged =
             visualDiff.changed ||
             appChanged ||
             uiCountChanged ||
-            prevAction.action === 'type_text' ||
+            popupChanged ||
+            focusedValueChanged ||
+            typeTextVerified ||
             prevAction.action === 'clipboard_read' ||
             prevAction.action === 'clipboard_write' ||
             prevAction.action === 'run_command' ||
-            prevAction.action === 'learn_skill' ||
-            prevAction.action === 'batch_actions' ||
-            prevAction.action === 'wait';
+            prevAction.action === 'learn_skill';
 
           prevStepEntry.stateChanged = stateChanged;
           if (!request.incognito && prevObservation) {
@@ -2704,7 +2925,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
               wm.noChangeStreak >= 1
                 ? `layar tidak berubah setelah ${prevStepEntry?.summary ?? 'aksi'}`
                 : undefined,
-            topK: 3,
+            topK: 4,
           });
           sameAppStepCount = observation.activeAppContext === lastRetrievedApp ? sameAppStepCount + 1 : 0;
           lastRetrievedApp = observation.activeAppContext;
@@ -2713,8 +2934,11 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           }
         }
 
+        const popupTextForCaptcha = (observation.popups ?? [])
+          .map((p) => `${p.title} ${p.messageText}`)
+          .join(' ');
         const captchaCheck = detectCaptchaForHandoff(
-          `${observation.targetLabel} ${observation.activeAppContext}`
+          `${observation.targetLabel} ${observation.activeAppContext} ${popupTextForCaptcha}`
         );
         if (captchaCheck.detected && captchaCheck.reason) {
           this.state.status = 'waiting-user';
@@ -2734,6 +2958,15 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         }
         this.state.currentTargetLabel = observation.targetLabel;
         this.state.stepCount = step;
+        this.state.cursorPosition = observation.cursor;
+        this.state.activePopups = (observation.popups ?? []).map((p) => ({
+          title: p.title,
+          kind: p.kind,
+          messageText: p.messageText.slice(0, 180),
+          buttonCount: p.buttons.length,
+        }));
+        this.state.lastCaptureMs = observation.captureMs;
+        this.state.activeMemorySummary = `${context ? 'Profil+Memori' : 'MEMORY.md'} · ${retrievedMemory.skills.length} skill · ${retrievedMemory.facts.length} fakta · ${retrievedMemory.episodes.length} ep`;
         this.syncWorkingMemoryToState(wm, retrievedMemory.totalHints, retrievedMemory.activeBuiltinSkills, dailyBlueprint.domainLabel);
         this.emitState();
 
@@ -2794,6 +3027,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
           step,
           noChangeStreak: wm.noChangeStreak,
           replanCount: multiAgentSession.replanCount,
+          hasPopup: (observation.popups?.length ?? 0) > 0,
         });
         const modelRoute = selectOptimalModelForStep({
           provider: this.config.provider,
@@ -2867,6 +3101,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
                     blockedOnCurrentScreen,
                     topEmpiricalStrategy,
                     avoidEmpiricalStrategy,
+                    activePopups: observation.popups,
                   });
                 })
               );
@@ -2930,6 +3165,7 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
                     blockedOnCurrentScreen,
                     topEmpiricalStrategy,
                     avoidEmpiricalStrategy,
+                    activePopups: observation.popups,
                   });
                   if (refinedScored.score >= bestCandidate.score) {
                     bestCandidate = refinedScored;
@@ -2988,13 +3224,18 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             return;
           }
 
-          const resolved = this.resolveElementIdCoordinates(rawProposed, observation.uiElements);
+          const resolved = this.resolveElementIdCoordinates(
+            rawProposed,
+            observation.uiElements,
+            observation.popups ?? []
+          );
           const criticVerdict = critiqueProposedAction({
             action: rawProposed,
             session: multiAgentSession,
             step,
             noChangeStreak: wm.noChangeStreak,
             recentSteps: this.state.steps.slice(-4),
+            activePopups: observation.popups,
           });
           multiAgentSession.lastCriticVerdict = criticVerdict.reason;
           this.state.criticVerdict = criticVerdict.reason;
@@ -3018,7 +3259,8 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
             memParams,
             observation.visualFingerprint.digest,
             observation.activeAppContext,
-            resolved
+            resolved,
+            observation.popups
           );
 
           if (guard.allowed) {
@@ -3266,7 +3508,15 @@ ${params.workingMemory.lastCommandOutput.slice(0, 900)}`
         this.host.beforeAction?.();
         let execResult: Awaited<ReturnType<CursorAgentManager['executeAction']>>;
         try {
-          execResult = await this.executeAction(proposed, target, signal, wm, observation.uiElements);
+          execResult = await this.executeAction(
+            proposed,
+            target,
+            signal,
+            wm,
+            observation.uiElements,
+            observation.popups ?? [],
+            observation.targetKind === 'screen' && target.kind === 'window'
+          );
         } catch (execErr) {
           const heal = classifyAndPlanSelfHeal({
             error: execErr,

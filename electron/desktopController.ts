@@ -1,4 +1,4 @@
-import { desktopCapturer, dialog, shell, BrowserWindow } from 'electron';
+import { desktopCapturer, dialog, screen, shell, BrowserWindow } from 'electron';
 import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
@@ -8,6 +8,8 @@ import readline from 'node:readline';
 import { promisify } from 'node:util';
 import type {
   DesktopAppInputEvent,
+  DesktopCursorState,
+  DesktopPopupNotice,
   DesktopUiElementInfo,
   DesktopWindowAction,
   DesktopWindowInfo,
@@ -52,6 +54,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -112,6 +115,9 @@ public static class FrameMuseWin32 {
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
@@ -133,6 +139,8 @@ public static class FrameMuseWin32 {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
 
     public static void EnableDpiAwareness() {
         try {
@@ -144,8 +152,12 @@ public static class FrameMuseWin32 {
         }
     }
 
+    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_TOPMOST = 0x00000008;
+    public const uint GW_OWNER = 4;
+    public const uint GW_ENABLEDPOPUP = 6;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     public const int DWMWA_CLOAKED = 14;
 
@@ -519,6 +531,54 @@ public static class FrameMuseWin32 {
         }
     }
 
+    private static ImageCodecInfo _jpegCodec = null;
+
+    private static ImageCodecInfo GetJpegCodec() {
+        if (_jpegCodec != null) return _jpegCodec;
+        ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+        foreach (ImageCodecInfo c in codecs) {
+            if (c.MimeType == "image/jpeg") {
+                _jpegCodec = c;
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static string EncodeBitmapToBase64Jpeg(Bitmap src, int maxWidth, int quality) {
+        int q = Math.Max(40, Math.Min(92, quality <= 0 ? 72 : quality));
+        int w = src.Width;
+        int h = src.Height;
+        Bitmap finalBmp = src;
+        if (maxWidth > 0 && w > maxWidth) {
+            int nh = Math.Max(1, (int)Math.Round(h * ((double)maxWidth / w)));
+            finalBmp = new Bitmap(maxWidth, nh, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(finalBmp)) {
+                g.CompositingQuality = CompositingQuality.HighSpeed;
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.SmoothingMode = SmoothingMode.HighSpeed;
+                g.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                g.DrawImage(src, 0, 0, maxWidth, nh);
+            }
+        }
+        try {
+            using (var ms = new MemoryStream()) {
+                ImageCodecInfo codec = GetJpegCodec();
+                if (codec != null) {
+                    using (var ep = new EncoderParameters(1)) {
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+                        finalBmp.Save(ms, codec, ep);
+                    }
+                } else {
+                    finalBmp.Save(ms, ImageFormat.Jpeg);
+                }
+                return Convert.ToBase64String(ms.ToArray());
+            }
+        } finally {
+            if (!ReferenceEquals(finalBmp, src)) finalBmp.Dispose();
+        }
+    }
+
     public static string CaptureWindowBase64Png(IntPtr hWnd, int maxWidth) {
         if (!IsWindow(hWnd)) return "";
         RECT r = GetAccurateRect(hWnd);
@@ -550,6 +610,25 @@ public static class FrameMuseWin32 {
         }
     }
 
+    public static string CaptureWindowBase64Jpeg(IntPtr hWnd, int maxWidth, int quality) {
+        if (!IsWindow(hWnd)) return "";
+        RECT r = GetAccurateRect(hWnd);
+        int w = r.Right - r.Left;
+        int h = r.Bottom - r.Top;
+        if (w <= 0 || h <= 0) return "";
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                IntPtr hdc = g.GetHdc();
+                try {
+                    PrintWindow(hWnd, hdc, 2);
+                } finally {
+                    g.ReleaseHdc(hdc);
+                }
+            }
+            return EncodeBitmapToBase64Jpeg(bmp, maxWidth, quality);
+        }
+    }
+
     private static void MoveCursorPointImmediate(int cx, int cy, int sw, int sh) {
         int absX = Math.Max(0, Math.Min(65535, (int)Math.Round(cx * 65535.0 / Math.Max(1, sw - 1))));
         int absY = Math.Max(0, Math.Min(65535, (int)Math.Round(cy * 65535.0 / Math.Max(1, sh - 1))));
@@ -576,20 +655,28 @@ public static class FrameMuseWin32 {
         if (!GetCursorPos(out start)) {
             start = new POINT { X = targetX, Y = targetY };
         }
-        int totalSteps = Math.Max(1, Math.Min(8, steps > 8 ? 6 : steps));
+        int totalSteps = Math.Max(1, Math.Min(5, steps > 5 ? 5 : steps));
         double dxTotal = targetX - start.X;
         double dyTotal = targetY - start.Y;
-        if (Math.Abs(dxTotal) < 16 && Math.Abs(dyTotal) < 16) {
+        if (Math.Abs(dxTotal) < 20 && Math.Abs(dyTotal) < 20) {
             totalSteps = 1;
         }
-        for (int i = 1; i <= totalSteps; i++) {
-            double p = (double)i / totalSteps;
-            double eased = 1.0 - Math.Pow(1.0 - p, 2.2);
-            int cx = start.X + (int)Math.Round(dxTotal * eased);
-            int cy = start.Y + (int)Math.Round(dyTotal * eased);
-            MoveCursorPointImmediate(cx, cy, sw, sh);
-            if (totalSteps > 1) {
-                System.Threading.Thread.Sleep(5);
+        bool hiRes = false;
+        try {
+            hiRes = (timeBeginPeriod(1) == 0);
+            for (int i = 1; i <= totalSteps; i++) {
+                double p = (double)i / totalSteps;
+                double eased = 1.0 - Math.Pow(1.0 - p, 2.2);
+                int cx = start.X + (int)Math.Round(dxTotal * eased);
+                int cy = start.Y + (int)Math.Round(dyTotal * eased);
+                MoveCursorPointImmediate(cx, cy, sw, sh);
+                if (totalSteps > 1 && i < totalSteps) {
+                    System.Threading.Thread.Sleep(3);
+                }
+            }
+        } finally {
+            if (hiRes) {
+                try { timeEndPeriod(1); } catch {}
             }
         }
     }
@@ -600,8 +687,8 @@ public static class FrameMuseWin32 {
         int sx = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normX)) * (sw - 1));
         int sy = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, normY)) * (sh - 1));
 
-        MoveCursorVisible(sx, sy, action == "move" ? 12 : 14);
-        System.Threading.Thread.Sleep(25);
+        MoveCursorVisible(sx, sy, action == "move" ? 4 : 5);
+        System.Threading.Thread.Sleep(6);
 
         if (action == "move") return;
 
@@ -627,7 +714,7 @@ public static class FrameMuseWin32 {
                 new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTUP } } }
             };
             SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
-            System.Threading.Thread.Sleep(35);
+            System.Threading.Thread.Sleep(24);
             SendInput((uint)click1.Length, click1, Marshal.SizeOf(typeof(INPUT)));
         } else if (action == "click") {
             pushMouse(downFlag, 0);
@@ -646,24 +733,32 @@ public static class FrameMuseWin32 {
         int sy1 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, fromNormY)) * (sh - 1));
         int sx2 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormX)) * (sw - 1));
         int sy2 = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, toNormY)) * (sh - 1));
-        int clampedSteps = Math.Max(4, Math.Min(30, steps <= 0 ? 12 : steps));
+        int clampedSteps = Math.Max(4, Math.Min(20, steps <= 0 ? 10 : steps));
 
         uint downFlag = button == "right" ? MOUSEEVENTF_RIGHTDOWN : (button == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
         uint upFlag = button == "right" ? MOUSEEVENTF_RIGHTUP : (button == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
 
-        MoveCursorVisible(sx1, sy1, 12);
-        System.Threading.Thread.Sleep(20);
+        MoveCursorVisible(sx1, sy1, 5);
+        System.Threading.Thread.Sleep(10);
         var downArr = new INPUT[] {
             new INPUT { type = INPUT_MOUSE, U = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } }
         };
         SendInput(1, downArr, Marshal.SizeOf(typeof(INPUT)));
 
-        for (int i = 1; i <= clampedSteps; i++) {
-            double t = (double)i / clampedSteps;
-            int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
-            int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
-            MoveCursorPointImmediate(cx, cy, sw, sh);
-            System.Threading.Thread.Sleep(14);
+        bool hiRes = false;
+        try {
+            hiRes = (timeBeginPeriod(1) == 0);
+            for (int i = 1; i <= clampedSteps; i++) {
+                double t = (double)i / clampedSteps;
+                int cx = sx1 + (int)Math.Round((sx2 - sx1) * t);
+                int cy = sy1 + (int)Math.Round((sy2 - sy1) * t);
+                MoveCursorPointImmediate(cx, cy, sw, sh);
+                System.Threading.Thread.Sleep(8);
+            }
+        } finally {
+            if (hiRes) {
+                try { timeEndPeriod(1); } catch {}
+            }
         }
 
         var upArr = new INPUT[] {
@@ -737,6 +832,119 @@ public static class FrameMuseWin32 {
                 if (!ReferenceEquals(finalBmp, bmp)) finalBmp.Dispose();
             }
         }
+    }
+
+    public static string CaptureScreenBase64Jpeg(int maxWidth, int quality) {
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        using (var bmp = new Bitmap(sw, sh, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.CopyFromScreen(0, 0, 0, 0, new Size(sw, sh), CopyPixelOperation.SourceCopy);
+            }
+            return EncodeBitmapToBase64Jpeg(bmp, maxWidth, quality);
+        }
+    }
+
+    public class PopupCandidate {
+        public string hwnd;
+        public int pid;
+        public string title;
+        public string className;
+        public string processName;
+        public string kind;
+        public int x;
+        public int y;
+        public int width;
+        public int height;
+        public bool overlaysTarget;
+    }
+
+    public static List<PopupCandidate> FindPopupsAndNotices(IntPtr targetHwnd, int excludePid) {
+        var list = new List<PopupCandidate>();
+        var seen = new HashSet<long>();
+        int sw = Math.Max(1, GetSystemMetrics(0));
+        int sh = Math.Max(1, GetSystemMetrics(1));
+        uint targetPid = 0;
+        if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd)) {
+            GetWindowThreadProcessId(targetHwnd, out targetPid);
+        }
+        IntPtr lastPopup = (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd)) ? GetLastActivePopup(targetHwnd) : IntPtr.Zero;
+        IntPtr enabledPopup = (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd)) ? GetWindow(targetHwnd, GW_ENABLEDPOPUP) : IntPtr.Zero;
+        IntPtr fgHwnd = GetForegroundWindow();
+
+        EnumWindows((hWnd, lParam) => {
+            if (list.Count >= 5) return false;
+            if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+            if (hWnd == targetHwnd) return true;
+            int cloaked = 0;
+            try { DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int))); } catch {}
+            if (cloaked != 0) return true;
+
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (excludePid > 0 && pid == (uint)excludePid) return true;
+
+            RECT r = GetAccurateRect(hWnd);
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w < 80 || h < 45 || (w >= sw - 8 && h >= sh - 48)) return true;
+
+            var clsSb = new StringBuilder(128);
+            GetClassName(hWnd, clsSb, clsSb.Capacity);
+            string cls = clsSb.ToString().Trim();
+            if (cls == "Shell_TrayWnd" || cls == "Progman" || cls == "WorkerW" || cls == "Windows.UI.Input.InputSite.WindowClass") return true;
+
+            int len = GetWindowTextLength(hWnd);
+            string title = "";
+            if (len > 0) {
+                var tSb = new StringBuilder(len + 1);
+                GetWindowText(hWnd, tSb, tSb.Capacity);
+                title = tSb.ToString().Trim();
+            }
+            string titleLow = title.ToLowerInvariant();
+            string clsLow = cls.ToLowerInvariant();
+            IntPtr owner = GetWindow(hWnd, GW_OWNER);
+            int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            bool isTopmost = (exStyle & WS_EX_TOPMOST) != 0;
+
+            bool isDialogClass = (cls == "#32770" || clsLow.Contains("dialog") || clsLow.Contains("bosa_sdm") || clsLow.Contains("taskdialog") || clsLow.Contains("credential"));
+            bool isOwnedByTarget = (targetHwnd != IntPtr.Zero && (owner == targetHwnd || hWnd == lastPopup || hWnd == enabledPopup));
+            bool isSamePidPopup = (targetPid > 0 && pid == targetPid && hWnd == fgHwnd && (w < (int)(sw * 0.85) || h < (int)(sh * 0.85)));
+            bool isToastTitle = (titleLow.Contains("new notification") || titleLow.Contains("notifikasi") || titleLow.Contains("notification") || titleLow.Contains("windows security") || titleLow.Contains("smartscreen") || titleLow.Contains("user account control"));
+            bool isBottomRightToast = (isTopmost && cls == "Windows.UI.Core.CoreWindow" && w <= 560 && h <= 360 && r.Left >= (int)(sw * 0.45) && r.Top >= (int)(sh * 0.35));
+
+            if (!isDialogClass && !isOwnedByTarget && !isSamePidPopup && !isToastTitle && !isBottomRightToast) {
+                return true;
+            }
+            if (!seen.Add(hWnd.ToInt64())) return true;
+
+            string procName = "";
+            try {
+                var p = Process.GetProcessById((int)pid);
+                procName = p.ProcessName;
+            } catch {}
+
+            string kind = (isToastTitle || isBottomRightToast)
+                ? "toast_notification"
+                : (isDialogClass || isOwnedByTarget ? "modal_dialog" : "popup_window");
+
+            list.Add(new PopupCandidate {
+                hwnd = hWnd.ToInt64().ToString(),
+                pid = (int)pid,
+                title = string.IsNullOrEmpty(title) ? cls : title,
+                className = cls,
+                processName = procName,
+                kind = kind,
+                x = r.Left,
+                y = r.Top,
+                width = w,
+                height = h,
+                overlaysTarget = (isOwnedByTarget || isSamePidPopup || isDialogClass || hWnd == fgHwnd)
+            });
+            return true;
+        }, IntPtr.Zero);
+
+        return list;
     }
 }
 "@
@@ -828,18 +1036,20 @@ public static class FrameMuseUia {
                                         string label = !string.IsNullOrEmpty(name) ? name : (!string.IsNullOrEmpty(autoId) ? autoId : cType);
                                         if (label.Length > 72) label = label.Substring(0, 72);
                                         string valStr = "";
-                                        try {
-                                            if (!el.Current.IsPassword) {
-                                                object vpObj;
-                                                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) {
-                                                    var vp = vpObj as ValuePattern;
-                                                    if (vp != null && !string.IsNullOrEmpty(vp.Current.Value)) {
-                                                        valStr = vp.Current.Value.Trim();
-                                                        if (valStr.Length > 100) valStr = valStr.Substring(0, 100);
+                                        if (cType == "Edit" || cType == "ComboBox" || cType == "Document" || cType == "Slider") {
+                                            try {
+                                                if (!el.Current.IsPassword) {
+                                                    object vpObj;
+                                                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) {
+                                                        var vp = vpObj as ValuePattern;
+                                                        if (vp != null && !string.IsNullOrEmpty(vp.Current.Value)) {
+                                                            valStr = vp.Current.Value.Trim();
+                                                            if (valStr.Length > 100) valStr = valStr.Substring(0, 100);
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        } catch {}
+                                            } catch {}
+                                        }
                                         bool focused = false;
                                         try { focused = el.Current.HasKeyboardFocus; } catch {}
                                         results.Add(new UiItem {
@@ -863,11 +1073,11 @@ public static class FrameMuseUia {
                 } catch {}
             }
 
-            if (depth < 8 && sw.ElapsedMilliseconds < budget) {
+            if (depth < 7 && sw.ElapsedMilliseconds < budget) {
                 try {
                     var child = walker.GetFirstChild(el);
                     int childCount = 0;
-                    while (child != null && childCount < 80 && sw.ElapsedMilliseconds < budget) {
+                    while (child != null && childCount < 65 && sw.ElapsedMilliseconds < budget) {
                         queue.Enqueue(Tuple.Create(child, depth + 1));
                         childCount++;
                         child = walker.GetNextSibling(child);
@@ -882,6 +1092,97 @@ public static class FrameMuseUia {
             return a.normX.CompareTo(b.normX);
         });
         return results;
+    }
+
+    public class PopupContent {
+        public string messageText;
+        public List<UiItem> buttons;
+    }
+
+    public static PopupContent ReadPopupContent(IntPtr hWnd, int screenWidth, int screenHeight, int timeoutMs) {
+        var content = new PopupContent {
+            messageText = "",
+            buttons = new List<UiItem>()
+        };
+        if (screenWidth < 10 || screenHeight < 10) return content;
+        int budget = Math.Max(80, Math.Min(450, timeoutMs <= 0 ? 180 : timeoutMs));
+        AutomationElement root = null;
+        try {
+            root = AutomationElement.FromHandle(hWnd);
+        } catch {
+            return content;
+        }
+        if (root == null) return content;
+
+        var sw = Stopwatch.StartNew();
+        var walker = TreeWalker.ControlViewWalker;
+        var queue = new Queue<Tuple<AutomationElement, int>>();
+        var texts = new List<string>();
+        var seenText = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        queue.Enqueue(Tuple.Create(root, 0));
+        int btnIdx = 0;
+
+        while (queue.Count > 0 && sw.ElapsedMilliseconds < budget && (texts.Count < 14 || content.buttons.Count < 12)) {
+            var pair = queue.Dequeue();
+            var el = pair.Item1;
+            int depth = pair.Item2;
+
+            if (depth > 0) {
+                try {
+                    string rawType = el.Current.ControlType != null ? el.Current.ControlType.ProgrammaticName : "";
+                    string cType = rawType.StartsWith("ControlType.") ? rawType.Substring(12) : rawType;
+                    string name = (el.Current.Name ?? "").Trim();
+                    string autoId = (el.Current.AutomationId ?? "").Trim();
+
+                    if ((cType == "Text" || cType == "Document" || cType == "StatusBar" || cType == "ToolTip") && !string.IsNullOrEmpty(name)) {
+                        if (seenText.Add(name) && texts.Count < 14) {
+                            texts.Add(name.Length > 180 ? name.Substring(0, 180) : name);
+                        }
+                    } else if (InteractiveTypes.Contains(cType) && content.buttons.Count < 12) {
+                        Rect br = el.Current.BoundingRectangle;
+                        if (!br.IsEmpty && !double.IsInfinity(br.Left) && !double.IsInfinity(br.Top) && br.Width >= 8 && br.Height >= 8) {
+                            double nx = Math.Max(0.0, Math.Min(1.0, br.Left / (double)screenWidth));
+                            double ny = Math.Max(0.0, Math.Min(1.0, br.Top / (double)screenHeight));
+                            double nw = Math.Max(0.005, Math.Min(1.0 - nx, br.Width / (double)screenWidth));
+                            double nh = Math.Max(0.005, Math.Min(1.0 - ny, br.Height / (double)screenHeight));
+                            string label = !string.IsNullOrEmpty(name) ? name : (!string.IsNullOrEmpty(autoId) ? autoId : cType);
+                            if (label.Length > 72) label = label.Substring(0, 72);
+                            bool focused = false;
+                            try { focused = el.Current.HasKeyboardFocus; } catch {}
+                            content.buttons.Add(new UiItem {
+                                id = "popup-" + (++btnIdx).ToString(),
+                                name = label,
+                                controlType = cType,
+                                automationId = autoId,
+                                normX = Math.Round(nx, 4),
+                                normY = Math.Round(ny, 4),
+                                normW = Math.Round(nw, 4),
+                                normH = Math.Round(nh, 4),
+                                isEnabled = el.Current.IsEnabled,
+                                value = "",
+                                hasKeyboardFocus = focused
+                            });
+                        }
+                    }
+                } catch {}
+            }
+
+            if (depth < 6 && sw.ElapsedMilliseconds < budget) {
+                try {
+                    var child = walker.GetFirstChild(el);
+                    int childCount = 0;
+                    while (child != null && childCount < 45 && sw.ElapsedMilliseconds < budget) {
+                        queue.Enqueue(Tuple.Create(child, depth + 1));
+                        childCount++;
+                        child = walker.GetNextSibling(child);
+                    }
+                } catch {}
+            }
+        }
+
+        string joined = string.Join(" | ", texts.ToArray());
+        content.messageText = joined.Length > 480 ? joined.Substring(0, 480) : joined;
+        return content;
     }
 }
 "@
@@ -1317,6 +1618,234 @@ while ($true) {
                 $val = if ($null -ne $req.text) { [string]$req.text } else { '' }
                 Set-Clipboard -Value $val
                 Write-JsonLine @{ id = $id; ok = $true }
+            }
+            'captureJpeg' {
+                $hwnd = [IntPtr][Int64]$req.hwnd
+                $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1024 }
+                $qual = if ($req.quality) { [int]$req.quality } else { 72 }
+                $b64 = [FrameMuseWin32]::CaptureWindowBase64Jpeg($hwnd, $maxW, $qual)
+                Write-JsonLine @{ id = $id; ok = ($b64.Length -gt 0); data = $b64 }
+            }
+            'captureScreenJpeg' {
+                $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1024 }
+                $qual = if ($req.quality) { [int]$req.quality } else { 72 }
+                $b64 = [FrameMuseWin32]::CaptureScreenBase64Jpeg($maxW, $qual)
+                Write-JsonLine @{ id = $id; ok = ($b64.Length -gt 0); data = $b64 }
+            }
+            'getCursorState' {
+                $sw = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(0))
+                $sh = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(1))
+                $pt = New-Object FrameMuseWin32+POINT
+                [void][FrameMuseWin32]::GetCursorPos([ref]$pt)
+                Write-JsonLine @{
+                    id = $id
+                    ok = $true
+                    data = @{
+                        x = $pt.X
+                        y = $pt.Y
+                        normX = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($pt.X / [double]$sw) * 1000)))
+                        normY = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($pt.Y / [double]$sh) * 1000)))
+                        screenWidth = $sw
+                        screenHeight = $sh
+                    }
+                }
+            }
+            'observeDesktopFast' {
+                $swClock = [System.Diagnostics.Stopwatch]::StartNew()
+                $excludePid = if ($req.excludePid) { [int]$req.excludePid } else { 0 }
+                $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1024 }
+                $qual = if ($req.quality) { [int]$req.quality } else { 70 }
+                $maxNodes = if ($req.maxNodes) { [int]$req.maxNodes } else { 75 }
+                $targetHwnd = if ($req.targetHwnd) { [IntPtr][Int64]$req.targetHwnd } else { [IntPtr]::Zero }
+
+                $sw = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(0))
+                $sh = [Math]::Max(1, [FrameMuseWin32]::GetSystemMetrics(1))
+
+                # 1. Live cursor position
+                $pt = New-Object FrameMuseWin32+POINT
+                [void][FrameMuseWin32]::GetCursorPos([ref]$pt)
+                $cursorObj = @{
+                    x = $pt.X
+                    y = $pt.Y
+                    normX = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($pt.X / [double]$sw) * 1000)))
+                    normY = [Math]::Round([Math]::Max(0, [Math]::Min(1000, ($pt.Y / [double]$sh) * 1000)))
+                    screenWidth = $sw
+                    screenHeight = $sh
+                }
+
+                # 2. Foreground window
+                $fgObj = $null
+                $fg = [FrameMuseWin32]::GetForegroundWindow()
+                if ($fg -ne [IntPtr]::Zero -and [FrameMuseWin32]::IsWindow($fg)) {
+                    [uint32]$fgPid = 0
+                    [void][FrameMuseWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+                    $fgLen = [FrameMuseWin32]::GetWindowTextLength($fg)
+                    $fgTitle = ''
+                    if ($fgLen -gt 0) {
+                        $sbFg = New-Object System.Text.StringBuilder ($fgLen + 1)
+                        [void][FrameMuseWin32]::GetWindowText($fg, $sbFg, $sbFg.Capacity)
+                        $fgTitle = $sbFg.ToString().Trim()
+                    }
+                    $fgProc = ''
+                    try {
+                        if ($fgPid -gt 0) {
+                            $pFg = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+                            if ($pFg) { $fgProc = $pFg.ProcessName }
+                        }
+                    } catch {}
+                    $fgR = [FrameMuseWin32]::GetAccurateRect($fg)
+                    $fgObj = @{
+                        hwnd = $fg.ToInt64().ToString()
+                        pid = [int]$fgPid
+                        title = $fgTitle
+                        processName = $fgProc
+                        bounds = @{
+                            x = $fgR.Left
+                            y = $fgR.Top
+                            width = ($fgR.Right - $fgR.Left)
+                            height = ($fgR.Bottom - $fgR.Top)
+                        }
+                        screenWidth = $sw
+                        screenHeight = $sh
+                    }
+                }
+
+                # 3. Open windows
+                $wins = [FrameMuseWin32]::ListWindows($excludePid)
+                $winArr = @()
+                foreach ($w in $wins) {
+                    $winArr += @{
+                        hwnd = $w.hwnd
+                        pid = $w.pid
+                        title = $w.title
+                        processName = $w.processName
+                        executablePath = $w.executablePath
+                        bounds = @{ x = $w.x; y = $w.y; width = $w.width; height = $w.height }
+                        isMinimized = $w.isMinimized
+                        isMaximized = $w.isMaximized
+                    }
+                }
+
+                # 4. Windows popups, modal dialogs, and toast notifications
+                $rawPopups = [FrameMuseWin32]::FindPopupsAndNotices($targetHwnd, $excludePid)
+                $popupArr = @()
+                $hasOverlayPopup = $false
+                foreach ($pop in $rawPopups) {
+                    if ($pop.overlaysTarget) { $hasOverlayPopup = $true }
+                    $msgText = ''
+                    $btnArr = @()
+                    if ($script:UiaAvailable -and $popupArr.Count -lt 3) {
+                        $popPtr = [IntPtr][Int64]$pop.hwnd
+                        $pc = [FrameMuseUia]::ReadPopupContent($popPtr, $sw, $sh, 150)
+                        $msgText = $pc.messageText
+                        foreach ($b in $pc.buttons) {
+                            $btnArr += @{
+                                id = $b.id
+                                name = $b.name
+                                controlType = $b.controlType
+                                automationId = $b.automationId
+                                normX = $b.normX
+                                normY = $b.normY
+                                normW = $b.normW
+                                normH = $b.normH
+                                isEnabled = $b.isEnabled
+                                value = $b.value
+                                hasKeyboardFocus = $b.hasKeyboardFocus
+                            }
+                        }
+                    }
+                    $popupArr += @{
+                        hwnd = $pop.hwnd
+                        title = $pop.title
+                        processName = $pop.processName
+                        kind = $pop.kind
+                        messageText = $msgText
+                        bounds = @{ x = $pop.x; y = $pop.y; width = $pop.width; height = $pop.height }
+                        buttons = $btnArr
+                    }
+                }
+
+                # 5. Fast direct JPEG screenshot (auto-switches to full-screen if a popup overlays target!)
+                $capturedFullScreen = $true
+                $jpegB64 = ''
+                if ($targetHwnd -ne [IntPtr]::Zero -and [FrameMuseWin32]::IsWindow($targetHwnd) -and -not $hasOverlayPopup) {
+                    if ([FrameMuseWin32]::IsIconic($targetHwnd)) {
+                        [void][FrameMuseWin32]::ShowWindow($targetHwnd, [FrameMuseWin32]::SW_SHOWNOACTIVATE)
+                        Start-Sleep -Milliseconds 40
+                    }
+                    $jpegB64 = [FrameMuseWin32]::CaptureWindowBase64Jpeg($targetHwnd, $maxW, $qual)
+                    if ($jpegB64.Length -gt 0) { $capturedFullScreen = $false }
+                }
+                if ($jpegB64.Length -eq 0) {
+                    $jpegB64 = [FrameMuseWin32]::CaptureScreenBase64Jpeg($maxW, $qual)
+                    $capturedFullScreen = $true
+                }
+
+                # 6. Fast UIA inspection (tight 320ms budget)
+                $uiArr = @()
+                if ($script:UiaAvailable) {
+                    $uiaHwnd = [IntPtr]::Zero
+                    $projToScreen = $false
+                    if (-not $capturedFullScreen -and $targetHwnd -ne [IntPtr]::Zero) {
+                        $uiaHwnd = $targetHwnd
+                        $projToScreen = $false
+                    } elseif ($fg -ne [IntPtr]::Zero -and $fgObj -and $fgObj.pid -ne $excludePid) {
+                        $uiaHwnd = $fg
+                        $projToScreen = $true
+                    } elseif ($targetHwnd -ne [IntPtr]::Zero -and [FrameMuseWin32]::IsWindow($targetHwnd)) {
+                        $uiaHwnd = $targetHwnd
+                        $projToScreen = $true
+                    }
+                    if ($uiaHwnd -ne [IntPtr]::Zero -and [FrameMuseWin32]::IsWindow($uiaHwnd)) {
+                        $ur = [FrameMuseWin32]::GetAccurateRect($uiaHwnd)
+                        $uw = $ur.Right - $ur.Left
+                        $uh = $ur.Bottom - $ur.Top
+                        if ($uw -ge 40 -and $uh -ge 30) {
+                            $items = [FrameMuseUia]::InspectElements($uiaHwnd, $ur.Left, $ur.Top, $uw, $uh, $maxNodes, 320)
+                            foreach ($it in $items) {
+                                $nx = $it.normX
+                                $ny = $it.normY
+                                $nw = $it.normW
+                                $nh = $it.normH
+                                if ($projToScreen) {
+                                    $nx = [Math]::Max(0.0, [Math]::Min(1.0, ($ur.Left + $it.normX * $uw) / [double]$sw))
+                                    $ny = [Math]::Max(0.0, [Math]::Min(1.0, ($ur.Top + $it.normY * $uh) / [double]$sh))
+                                    $nw = [Math]::Max(0.005, [Math]::Min(1.0 - $nx, ($it.normW * $uw) / [double]$sw))
+                                    $nh = [Math]::Max(0.005, [Math]::Min(1.0 - $ny, ($it.normH * $uh) / [double]$sh))
+                                }
+                                $uiArr += @{
+                                    id = $it.id
+                                    name = $it.name
+                                    controlType = $it.controlType
+                                    automationId = $it.automationId
+                                    normX = [Math]::Round($nx, 4)
+                                    normY = [Math]::Round($ny, 4)
+                                    normW = [Math]::Round($nw, 4)
+                                    normH = [Math]::Round($nh, 4)
+                                    isEnabled = $it.isEnabled
+                                    value = $it.value
+                                    hasKeyboardFocus = $it.hasKeyboardFocus
+                                }
+                            }
+                        }
+                    }
+                }
+
+                $swClock.Stop()
+                Write-JsonLine @{
+                    id = $id
+                    ok = ($jpegB64.Length -gt 0)
+                    data = @{
+                        jpegBase64 = $jpegB64
+                        capturedFullScreen = $capturedFullScreen
+                        foreground = $fgObj
+                        cursor = $cursorObj
+                        popups = $popupArr
+                        uiElements = $uiArr
+                        openWindows = $winArr
+                        captureMs = [int]$swClock.ElapsedMilliseconds
+                    }
+                }
             }
             default {
                 Write-JsonLine @{ id = $id; ok = $false; error = "Unknown cmd: $cmd" }
@@ -2196,6 +2725,311 @@ export class DesktopController {
       // Ignore foreground query errors.
     }
     return null;
+  }
+
+  async getCursorState(): Promise<DesktopCursorState | null> {
+    // Fast Electron native path first (instant, zero IPC overhead)
+    try {
+      const pt = screen.getCursorScreenPoint();
+      const primary = screen.getPrimaryDisplay();
+      const sw = Math.max(1, primary?.bounds?.width || 1920);
+      const sh = Math.max(1, primary?.bounds?.height || 1080);
+      if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        return {
+          x: Math.round(pt.x),
+          y: Math.round(pt.y),
+          normX: Math.round(Math.max(0, Math.min(1000, (pt.x / sw) * 1000))),
+          normY: Math.round(Math.max(0, Math.min(1000, (pt.y / sh) * 1000))),
+          screenWidth: sw,
+          screenHeight: sh,
+        };
+      }
+    } catch {
+      // Fall back to Win32 bridge
+    }
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('getCursorState', {}, 1500);
+        if (res.ok && res.data && typeof res.data === 'object') {
+          const d = res.data as Partial<DesktopCursorState>;
+          return {
+            x: Number(d.x ?? 0),
+            y: Number(d.y ?? 0),
+            normX: Number(d.normX ?? 0),
+            normY: Number(d.normY ?? 0),
+            screenWidth: Math.max(1, Number(d.screenWidth ?? 1920)),
+            screenHeight: Math.max(1, Number(d.screenHeight ?? 1080)),
+          };
+        }
+      } catch {
+        // Ignore cursor state errors
+      }
+    }
+    return null;
+  }
+
+  async captureWindowJpegBase64(hwnd: string, maxWidth = 1024, quality = 70): Promise<string | null> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('captureJpeg', { hwnd, maxWidth, quality }, 3500);
+        if (res.ok && typeof res.data === 'string' && res.data.length > 0) {
+          return res.data;
+        }
+      } catch {
+        // Fall through to Electron native JPEG fallback
+      }
+    }
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['window'],
+        thumbnailSize: { width: maxWidth, height: Math.round((maxWidth * 9) / 16) },
+      });
+      const target = sources.find(
+        (s) => extractHwndFromSourceId(s.id) === hwnd || s.id === hwnd
+      );
+      if (target && !target.thumbnail.isEmpty()) {
+        return target.thumbnail.toJPEG(quality).toString('base64');
+      }
+    } catch {
+      // Ignore capture errors
+    }
+    return null;
+  }
+
+  async captureScreenJpegBase64(maxWidth = 1024, quality = 70): Promise<string | null> {
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send('captureScreenJpeg', { maxWidth, quality }, 3500);
+        if (res.ok && typeof res.data === 'string' && res.data.length > 0) {
+          return res.data;
+        }
+      } catch {
+        // Fall through to Electron native JPEG fallback
+      }
+    }
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: maxWidth, height: Math.round((maxWidth * 9) / 16) },
+      });
+      const primary = sources[0];
+      if (primary && !primary.thumbnail.isEmpty()) {
+        return primary.thumbnail.toJPEG(quality).toString('base64');
+      }
+    } catch {
+      // Ignore screen capture errors
+    }
+    return null;
+  }
+
+  async observeDesktopFast(options?: {
+    targetHwnd?: string;
+    maxWidth?: number;
+    quality?: number;
+    maxNodes?: number;
+  }): Promise<{
+    jpegBase64: string;
+    capturedFullScreen: boolean;
+    foreground: {
+      hwnd: string;
+      pid: number;
+      title: string;
+      processName: string;
+      bounds: WindowBounds;
+      screenWidth: number;
+      screenHeight: number;
+    } | null;
+    cursor: DesktopCursorState | null;
+    popups: DesktopPopupNotice[];
+    uiElements: DesktopUiElementInfo[];
+    openWindows: DesktopWindowInfo[];
+    captureMs: number;
+  } | null> {
+    const started = Date.now();
+    const maxWidth = options?.maxWidth ?? 1024;
+    const quality = options?.quality ?? 70;
+    const maxNodes = options?.maxNodes ?? 75;
+
+    if (process.platform === 'win32' && this.win32) {
+      try {
+        const res = await this.win32.send(
+          'observeDesktopFast',
+          {
+            targetHwnd: options?.targetHwnd ?? '',
+            excludePid: process.pid,
+            maxWidth,
+            quality,
+            maxNodes,
+          },
+          4500
+        );
+        if (res.ok && res.data && typeof res.data === 'object') {
+          const d = res.data as {
+            jpegBase64?: string;
+            capturedFullScreen?: boolean;
+            foreground?: {
+              hwnd?: string;
+              pid?: number;
+              title?: string;
+              processName?: string;
+              bounds?: WindowBounds;
+              screenWidth?: number;
+              screenHeight?: number;
+            } | null;
+            cursor?: DesktopCursorState | null;
+            popups?: Array<Partial<DesktopPopupNotice>>;
+            uiElements?: DesktopUiElementInfo[];
+            openWindows?: RawOsWindow[];
+            captureMs?: number;
+          };
+
+          const jpegBase64 = typeof d.jpegBase64 === 'string' ? d.jpegBase64 : '';
+          if (!jpegBase64) {
+            return null;
+          }
+
+          const foreground =
+            d.foreground && d.foreground.hwnd && d.foreground.bounds
+              ? {
+                  hwnd: String(d.foreground.hwnd),
+                  pid: Number(d.foreground.pid ?? 0),
+                  title: String(d.foreground.title ?? ''),
+                  processName: String(d.foreground.processName ?? ''),
+                  bounds: d.foreground.bounds,
+                  screenWidth: Math.max(1, Number(d.foreground.screenWidth ?? 1920)),
+                  screenHeight: Math.max(1, Number(d.foreground.screenHeight ?? 1080)),
+                }
+              : null;
+
+          // Normalize popup button IDs uniquely across all detected popups (popup-1, popup-2, ...)
+          let popupBtnCounter = 1;
+          const popups: DesktopPopupNotice[] = Array.isArray(d.popups)
+            ? d.popups
+                .filter((p): p is Partial<DesktopPopupNotice> => Boolean(p && p.hwnd))
+                .map((p) => {
+                  const buttons: DesktopUiElementInfo[] = Array.isArray(p.buttons)
+                    ? p.buttons.map((b) => ({
+                        id: `popup-${popupBtnCounter++}`,
+                        name: String(b.name ?? ''),
+                        controlType: String(b.controlType ?? 'Button'),
+                        automationId: b.automationId ? String(b.automationId) : undefined,
+                        normX: Number(b.normX ?? 0.5),
+                        normY: Number(b.normY ?? 0.5),
+                        normW: Number(b.normW ?? 0.06),
+                        normH: Number(b.normH ?? 0.04),
+                        isEnabled: b.isEnabled !== false,
+                        value: b.value ? String(b.value) : undefined,
+                        hasKeyboardFocus: Boolean(b.hasKeyboardFocus),
+                      }))
+                    : [];
+                  return {
+                    hwnd: String(p.hwnd),
+                    title: String(p.title ?? 'Popup Windows'),
+                    processName: String(p.processName ?? ''),
+                    kind:
+                      p.kind === 'toast_notification' || p.kind === 'popup_window'
+                        ? p.kind
+                        : 'modal_dialog',
+                    messageText: String(p.messageText ?? ''),
+                    bounds: p.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
+                    buttons,
+                  };
+                })
+            : [];
+
+          const uiElements = Array.isArray(d.uiElements) ? d.uiElements : [];
+          const openWindows: DesktopWindowInfo[] = Array.isArray(d.openWindows)
+            ? d.openWindows.map((win) => ({
+                id: `window:${win.hwnd}:0`,
+                hwnd: String(win.hwnd),
+                pid: Number(win.pid ?? 0),
+                title: String(win.title ?? ''),
+                processName: String(win.processName ?? ''),
+                executablePath: win.executablePath || undefined,
+                sourceId: `window:${win.hwnd}:0`,
+                bounds: win.bounds,
+                isMinimized: Boolean(win.isMinimized),
+                isMaximized: Boolean(win.isMaximized),
+              }))
+            : [];
+
+          // Enrich cursor with hovered element using UIA & popup button bounding boxes (zero extra OS calls!)
+          let cursor: DesktopCursorState | null = d.cursor
+            ? {
+                x: Number(d.cursor.x ?? 0),
+                y: Number(d.cursor.y ?? 0),
+                normX: Number(d.cursor.normX ?? 0),
+                normY: Number(d.cursor.normY ?? 0),
+                screenWidth: Math.max(1, Number(d.cursor.screenWidth ?? 1920)),
+                screenHeight: Math.max(1, Number(d.cursor.screenHeight ?? 1080)),
+              }
+            : null;
+
+          if (cursor) {
+            const cx = cursor.normX / 1000;
+            const cy = cursor.normY / 1000;
+            const candidates: DesktopUiElementInfo[] = [
+              ...popups.flatMap((p) => p.buttons),
+              ...(d.capturedFullScreen ? uiElements : []),
+            ];
+            let best: { el: DesktopUiElementInfo; area: number } | null = null;
+            for (const el of candidates) {
+              const pad = 0.004;
+              if (
+                cx >= el.normX - pad &&
+                cx <= el.normX + Math.max(0.012, el.normW) + pad &&
+                cy >= el.normY - pad &&
+                cy <= el.normY + Math.max(0.012, el.normH) + pad
+              ) {
+                const area = el.normW * el.normH;
+                if (!best || area < best.area) {
+                  best = { el, area };
+                }
+              }
+            }
+            if (best) {
+              cursor.hoveredElement = `[${best.el.id}] ${best.el.controlType} "${best.el.name}"`;
+            }
+          }
+
+          return {
+            jpegBase64,
+            capturedFullScreen: d.capturedFullScreen !== false,
+            foreground,
+            cursor,
+            popups,
+            uiElements,
+            openWindows,
+            captureMs: Math.max(1, Number(d.captureMs ?? Date.now() - started)),
+          };
+        }
+      } catch {
+        // Fall through to cross-platform fallback below
+      }
+    }
+
+    // Cross-platform fallback (Linux / macOS / non-Win32)
+    const jpegBase64 = options?.targetHwnd
+      ? (await this.captureWindowJpegBase64(options.targetHwnd, maxWidth, quality)) ??
+        (await this.captureScreenJpegBase64(maxWidth, quality))
+      : await this.captureScreenJpegBase64(maxWidth, quality);
+    if (!jpegBase64) {
+      return null;
+    }
+    const [cursor, openWindows] = await Promise.all([
+      this.getCursorState(),
+      this.listWindows({ includeThumbnails: false }).catch(() => []),
+    ]);
+    return {
+      jpegBase64,
+      capturedFullScreen: !options?.targetHwnd,
+      foreground: null,
+      cursor,
+      popups: [],
+      uiElements: [],
+      openWindows,
+      captureMs: Math.max(1, Date.now() - started),
+    };
   }
 
   async getClipboardText(): Promise<string> {

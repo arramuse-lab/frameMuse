@@ -13,6 +13,8 @@ import type {
   DesktopWindowInfo,
   DownloadAction,
   InstalledExtensionInfo,
+  IslandMode,
+  IslandStateSnapshot,
   WindowBounds,
   WindowControlAction,
 } from '../../electron/types';
@@ -646,4 +648,41 @@ export async function removeAutomationRule(id: string) {
 export async function fetchProactiveInitiatives() {
   if (!window.frameMuse?.scanProactiveInitiatives) return [];
   return window.frameMuse.scanProactiveInitiatives();
+}
+
+export async function setIslandUiMode(payload: {
+  mode?: IslandMode;
+  autoHide?: boolean;
+  pinned?: boolean;
+}): Promise<IslandStateSnapshot> {
+  if (window.frameMuse?.setIslandMode) {
+    return window.frameMuse.setIslandMode(payload);
+  }
+  return {
+    mode: payload.mode ?? 'bar',
+    autoHide: payload.autoHide ?? true,
+    pinned: payload.pinned ?? false,
+    dimmed: false,
+  };
+}
+
+export async function fetchIslandState(): Promise<IslandStateSnapshot> {
+  if (window.frameMuse?.getIslandState) {
+    return window.frameMuse.getIslandState();
+  }
+  return {
+    mode: 'bar',
+    autoHide: true,
+    pinned: false,
+    dimmed: false,
+  };
+}
+
+export function subscribeIslandState(
+  listener: (state: IslandStateSnapshot) => void
+): () => void {
+  if (window.frameMuse?.onIslandState) {
+    return window.frameMuse.onIslandState(listener);
+  }
+  return () => {};
 }

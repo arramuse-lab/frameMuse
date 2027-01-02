@@ -389,6 +389,12 @@ export interface FrameMuseBridge {
   toggleAutomationRule: (payload: { id: string; enabled: boolean }) => Promise<{ ok: boolean }>;
   deleteAutomationRule: (id: string) => Promise<{ ok: boolean }>;
   scanProactiveInitiatives: () => Promise<ProactiveSuggestion[]>;
+  setIslandMode: (payload: {
+    mode?: IslandMode;
+    autoHide?: boolean;
+    pinned?: boolean;
+  }) => Promise<IslandStateSnapshot>;
+  getIslandState: () => Promise<IslandStateSnapshot>;
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) => () => void;
@@ -402,6 +408,7 @@ export interface FrameMuseBridge {
   onExtensionTabGroup: (listener: (event: ExtensionTabGroupEvent) => void) => () => void;
   onDesktopSessionUpdated: (listener: (session: DesktopAppSessionInfo) => void) => () => void;
   onCursorAgentState: (listener: (state: CursorAgentStateSnapshot) => void) => () => void;
+  onIslandState: (listener: (state: IslandStateSnapshot) => void) => () => void;
 }
 
 // ── Built-in Multi-Provider Cursor Agent ────────────────────────────────────
@@ -650,8 +657,47 @@ export interface CursorAgentStateSnapshot {
   selfHealsCount?: number;
   lastSelfHealNote?: string;
   ttcTelemetry?: string;
+  cursorPosition?: DesktopCursorState;
+  activePopups?: Array<{
+    title: string;
+    kind: string;
+    messageText: string;
+    buttonCount: number;
+  }>;
+  lastCaptureMs?: number;
+  activeMemorySummary?: string;
   lastClipboardPreview?: string;
   lastCommandOutput?: string;
+}
+
+export interface DesktopCursorState {
+  x: number;
+  y: number;
+  /** Normalized 0..1000 screen coordinates */
+  normX: number;
+  normY: number;
+  screenWidth: number;
+  screenHeight: number;
+  hoveredElement?: string;
+}
+
+export interface DesktopPopupNotice {
+  hwnd: string;
+  title: string;
+  processName: string;
+  kind: 'modal_dialog' | 'toast_notification' | 'popup_window';
+  messageText: string;
+  bounds: { x: number; y: number; width: number; height: number };
+  buttons: DesktopUiElementInfo[];
+}
+
+export type IslandMode = 'icon' | 'bar' | 'drawer';
+
+export interface IslandStateSnapshot {
+  mode: IslandMode;
+  autoHide: boolean;
+  pinned: boolean;
+  dimmed: boolean;
 }
 
 // ── 6-Tier Adaptive Agent Memory (MEMORY.md Runtime) ────────────────────────

@@ -6,7 +6,6 @@ import {
   DownloadItem,
   globalShortcut,
   ipcMain,
-  screen,
   session,
   Session,
   dialog,
@@ -15,7 +14,7 @@ import {
 } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { FloatingAgentController } from './agentFloatingWindow';
+import { computeWebcamIslandBounds, FloatingAgentController } from './agentFloatingWindow';
 import { CursorAgentManager } from './cursorAgent';
 import { BUILTIN_WINDOWS_SKILLS } from './windowsSkills';
 import { DAILY_TASK_RECIPES } from './dailyTaskEngine';
@@ -42,6 +41,8 @@ import type {
   DesktopWindowAction,
   DownloadAction,
   ElectronDownloadEvent,
+  IslandMode,
+  IslandStateSnapshot,
   WindowBounds,
   WindowControlAction,
 } from './types';
@@ -56,7 +57,14 @@ const configuredSessions = new Set<string>();
 const blockedCounts = new Map<string, number>();
 const activeDownloads = new Map<string, DownloadItem>();
 
-const floatingAgentController = new FloatingAgentController(() => mainWindow);
+const floatingAgentController = new FloatingAgentController(
+  () => mainWindow,
+  (islandState: IslandStateSnapshot) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('fm:island-state', islandState);
+    }
+  }
+);
 
 function emitToMain<T>(channel: string, payload: T): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -64,7 +72,7 @@ function emitToMain<T>(channel: string, payload: T): void {
   }
   if (channel === 'fm:agent-state') {
     const status = (payload as unknown as CursorAgentStateSnapshot).status;
-    floatingAgentController.setRunning(status === 'running');
+    floatingAgentController.setAgentStatus(status);
   }
 }
 
@@ -296,22 +304,22 @@ function attachWebContentsGuards(contents: WebContents, partition: string): void
 }
 
 function createMainWindow(): void {
-  const display = screen.getPrimaryDisplay();
-  const wa = display.workArea;
-  const width = Math.min(420, Math.max(360, Math.round(wa.width * 0.28)));
-  const height = Math.min(760, Math.max(540, wa.height - 32));
+  const initialBounds = computeWebcamIslandBounds('bar');
 
   mainWindow = new BrowserWindow({
-    width,
-    height,
-    x: wa.x + wa.width - width - 16,
-    y: wa.y + 16,
-    minWidth: 340,
-    minHeight: 400,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    x: initialBounds.x,
+    y: initialBounds.y,
+    minWidth: 80,
+    minHeight: 48,
     title: 'Agen Kursor AI — frameMuse',
-    backgroundColor: '#ffffff',
+    transparent: true,
+    backgroundColor: '#00000000',
     frame: false,
-    resizable: true,
+    thickFrame: false,
+    hasShadow: false,
+    resizable: false,
     maximizable: false,
     minimizable: true,
     fullscreenable: false,
@@ -329,6 +337,9 @@ function createMainWindow(): void {
 
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  mainWindow.once('ready-to-show', () => {
+    floatingAgentController.attachWindow();
+  });
 
   configurePartitionSession('persist:ws-default');
   extensionsManager.ensureCrxProtocol(mainWindow.webContents.session);
@@ -754,10 +765,37 @@ function registerIpcHandlers(): void {
       return cursorAgentManager.respondApproval(payload);
     }
   );
+  function normalizeTrustedFrameUrl(rawUrl: string): string {
+    try {
+      const parsed = new URL(rawUrl);
+      parsed.hash = '';
+      parsed.search = '';
+      let decodedPath = parsed.pathname;
+      try {
+        decodedPath = decodeURIComponent(decodedPath);
+      } catch {
+        // Keep original pathname if malformed percent sequence
+      }
+      decodedPath = decodedPath.replace(/\/+$/, '') || '/';
+      if (parsed.protocol === 'file:' && process.platform === 'win32') {
+        decodedPath = decodedPath.toLowerCase();
+      } else if (parsed.protocol === 'file:') {
+        decodedPath = decodedPath.replace(/^\/([A-Za-z]):\//, (_, drv: string) => `/${drv.toLowerCase()}:/`);
+      }
+      return `${parsed.protocol}//${parsed.host.toLowerCase()}${decodedPath}`;
+    } catch {
+      return rawUrl.split('#')[0].split('?')[0].replace(/\/+$/, '');
+    }
+  }
+
   function checkMemorySender(event: Electron.IpcMainInvokeEvent) {
     const entry = process.env.VITE_DEV_SERVER_URL || memoryFileURL(path.join(__dirname, '../dist/index.html')).href;
-    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
-        event.senderFrame.url.split('#')[0] !== new URL(entry).href) {
+    const senderUrl = event.senderFrame?.url ?? '';
+    if (
+      event.sender !== mainWindow?.webContents ||
+      event.senderFrame !== event.sender.mainFrame ||
+      normalizeTrustedFrameUrl(senderUrl) !== normalizeTrustedFrameUrl(entry)
+    ) {
       throw new Error('Akses memori ditolak.');
     }
   }
@@ -950,6 +988,12 @@ function registerIpcHandlers(): void {
       return { ok: false, error: err instanceof Error ? err.message : 'Gagal mengimpor bundle skill.' };
     }
   });
+  ipcMain.handle(
+    'fm:island-set-mode',
+    (_event, payload: { mode?: IslandMode; autoHide?: boolean; pinned?: boolean }) =>
+      floatingAgentController.setState(payload ?? {})
+  );
+  ipcMain.handle('fm:island-get-state', () => floatingAgentController.getState());
 }
 
 app.whenReady().then(async () => {
@@ -970,11 +1014,7 @@ app.whenReady().then(async () => {
   });
   try {
     globalShortcut.register('Alt+Shift+M', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      floatingAgentController.toggleFromShortcut();
     });
   } catch {
     // Ignore global shortcut conflict if already claimed by another Windows app

@@ -21,6 +21,7 @@ import type {
   AgentMemorySnapshot,
   AgentObservedAnchor,
   CursorAgentAction,
+  DesktopPopupNotice,
   DesktopUiElementInfo,
 } from './types';
 
@@ -69,6 +70,18 @@ export interface RetrievedMemoryContext {
   totalHints: number;
 }
 
+export interface RecentActionTrace {
+  sig: string;
+  action: CursorAgentAction['action'];
+  x?: number;
+  y?: number;
+  appContext: string;
+  summary: string;
+  stateChanged: boolean;
+  diffPct: number;
+  digest: string;
+}
+
 export interface WorkingMemoryState {
   taskId: string;
   taskPlan: string[];
@@ -86,6 +99,10 @@ export interface WorkingMemoryState {
   attemptsBySignature: Map<string, number>;
   /** Last N spatial click coordinates that had zero effect on the current screen. */
   blockedCoordsOnDigest: Map<string, Array<{ x: number; y: number; action: string; summary: string }>>;
+  /** Rolling history of recent executed actions for oscillation (A-B-A-B) and flicker-immune loop detection. */
+  recentActions: RecentActionTrace[];
+  /** Number of consecutive wait actions to prevent passive wait-loops. */
+  consecutiveWaits: number;
   /** IDs of Tier 3 skills applied during this run for post-run reinforcement/circuit-breaker feedback. */
   appliedSkillIds: Set<string>;
 }
@@ -261,6 +278,30 @@ export function computeActionSignature(appContext: string, action: CursorAgentAc
   if (action.action === 'scroll') {
     return `${normApp}|scroll|${action.direction ?? 'down'}`;
   }
+  if (action.action === 'batch_actions' && Array.isArray(action.actions)) {
+    const stepsSig = action.actions
+      .slice(0, 4)
+      .map((m) =>
+        m.element_id
+          ? `${m.action}:${m.element_id.toLowerCase()}`
+          : m.key
+          ? `${m.action}:${m.key.toLowerCase()}`
+          : typeof m.x === 'number' && typeof m.y === 'number'
+          ? `${m.action}:${Math.round(m.x / 30) * 30},${Math.round(m.y / 30) * 30}`
+          : `${m.action}:${(m.text ?? '').slice(0, 16).toLowerCase()}`
+      )
+      .join(';');
+    return `${normApp}|batch|${stepsSig}`;
+  }
+  if (action.action === 'run_command') {
+    return `${normApp}|cmd|${(action.command ?? '').trim().toLowerCase().slice(0, 64)}`;
+  }
+  if (action.action === 'window_control') {
+    return `${normApp}|win|${action.window_action ?? ''}`;
+  }
+  if (action.action === 'dom_action') {
+    return `${normApp}|dom|${action.dom_op ?? ''}:${(action.dom_id ?? action.dom_selector ?? '').toLowerCase().slice(0, 40)}`;
+  }
   return `${normApp}|${action.action}`;
 }
 
@@ -278,6 +319,8 @@ function tokenizeForSimilarity(text: string): Map<string, number> {
   for (const w of words) {
     freq.set(`w:${w}`, (freq.get(`w:${w}`) ?? 0) + 2);
     if (w.length >= 4) {
+      const prefix = `p:${w.slice(0, 4)}`;
+      freq.set(prefix, (freq.get(prefix) ?? 0) + 1);
       for (let i = 0; i <= w.length - 3; i += 1) {
         const tri = `t:${w.slice(i, i + 3)}`;
         freq.set(tri, (freq.get(tri) ?? 0) + 1);
@@ -359,47 +402,105 @@ export function createWorkingMemory(taskId: string): WorkingMemoryState {
     blockedByDigest: new Map(),
     attemptsBySignature: new Map(),
     blockedCoordsOnDigest: new Map(),
+    recentActions: [],
+    consecutiveWaits: 0,
     appliedSkillIds: new Set(),
   };
 }
 
 /**
  * Checks whether a proposed action violates MEMORY.md §4.4 Loop & Deadlock Guard.
- * Blocks repeat clicks on an unchanged screen BEFORE executing the mouse click!
+ * Blocks repeat clicks, A->B->A->B oscillation, flicker-masked dead clicks, wait-loops,
+ * and clicks behind blocking Windows modal dialogs BEFORE executing!
  */
 export function evaluateLoopGuard(
   wm: WorkingMemoryState,
   params: AgentMemoryParameters,
   stateDigest: string,
   appContext: string,
-  action: CursorAgentAction
+  action: CursorAgentAction,
+  activePopups?: DesktopPopupNotice[]
 ): {
   allowed: boolean;
   reason?: string;
   shouldEscalateHitl?: boolean;
   blockedSummaries: string[];
 } {
-  if (
-    action.action === 'done' ||
-    action.action === 'ask_user' ||
-    action.action === 'wait'
-  ) {
+  if (action.action === 'done' || action.action === 'ask_user') {
     return { allowed: true, blockedSummaries: [] };
   }
 
-  const sig = computeActionSignature(appContext, action);
   const digestMap = wm.blockedByDigest.get(stateDigest);
   const blockedSummaries = digestMap
     ? Array.from(digestMap.values()).map((entry) => `- ${entry.summary} (${entry.reason})`)
     : [];
 
+  // 0. Prevent passive wait-loop (max 2 consecutive waits)
+  if (action.action === 'wait') {
+    if ((wm.consecutiveWaits ?? 0) >= 2) {
+      return {
+        allowed: false,
+        reason: `Sudah menunggu ${wm.consecutiveWaits}x berturut-turut tanpa kemajuan. DILARANG wait lagi — ambil tindakan aktif (cek popup, tekan tombol/shortcut, klik elemen UIA berbeda, atau verifikasi via run_command).`,
+        shouldEscalateHitl: wm.strategyFailureCount >= params.maxStrategyFailures,
+        blockedSummaries,
+      };
+    }
+    return { allowed: true, blockedSummaries };
+  }
+
+  const sig = computeActionSignature(appContext, action);
   const isPointerClick =
     action.action === 'click' ||
     action.action === 'double_click' ||
     action.action === 'right_click' ||
     action.action === 'move';
 
-  // 1. Exact signature already failed with zero visual change on THIS screen digest
+  // 1. Blocking Windows Modal Dialog guard — prevent dead clicks behind an active popup!
+  const modalPopups = (activePopups ?? []).filter(
+    (p) => p.kind === 'modal_dialog' && p.buttons.length > 0
+  );
+  if (modalPopups.length > 0 && isPointerClick) {
+    const targetingPopupBtn = Boolean(action.element_id && action.element_id.startsWith('popup-'));
+    let insideAnyModal = false;
+    if (!targetingPopupBtn && typeof action.x === 'number' && typeof action.y === 'number') {
+      const clickNormX = action.x / 1000;
+      const clickNormY = action.y / 1000;
+      insideAnyModal = modalPopups.some((p) => {
+        if (!p.buttons.length) return false;
+        let minX = 1,
+          minY = 1,
+          maxX = 0,
+          maxY = 0;
+        for (const b of p.buttons) {
+          minX = Math.min(minX, b.normX - b.normW);
+          minY = Math.min(minY, b.normY - b.normH * 4);
+          maxX = Math.max(maxX, b.normX + b.normW);
+          maxY = Math.max(maxY, b.normY + b.normH);
+        }
+        return (
+          clickNormX >= minX - 0.14 &&
+          clickNormX <= maxX + 0.14 &&
+          clickNormY >= minY - 0.18 &&
+          clickNormY <= maxY + 0.08
+        );
+      });
+    }
+    if (!targetingPopupBtn && !insideAnyModal && wm.noChangeStreak >= 1) {
+      const topPopup = modalPopups[0];
+      const btnHint = topPopup.buttons
+        .slice(0, 4)
+        .map((b) => `[${b.id}] "${b.name}"`)
+        .join(', ');
+      return {
+        allowed: false,
+        reason: `Ada POPUP MODAL WINDOWS aktif "${topPopup.title}" (${topPopup.messageText.slice(0, 120) || 'dialog sistem'}) yang memblokir jendela di belakangnya! Jangan klik di luar popup — tangani popup dulu menggunakan element_id: ${btnHint} atau tombol Enter/Escape.`,
+        shouldEscalateHitl: false,
+        blockedSummaries,
+      };
+    }
+  }
+
+  // 2. Exact signature already failed with zero visual change on THIS screen digest
   const priorOnSameDigest = digestMap?.get(sig);
   if (priorOnSameDigest) {
     const limit = isPointerClick ? 1 : params.maxIdenticalRepeats;
@@ -413,13 +514,13 @@ export function evaluateLoopGuard(
     }
   }
 
-  // 2. Spatial proximity check (within 32/1000 units of a previously dead click on this screen)
+  // 3. Spatial proximity check (within 36/1000 units of a previously dead click on this screen)
   if (isPointerClick && typeof action.x === 'number' && typeof action.y === 'number') {
     const deadCoords = wm.blockedCoordsOnDigest.get(stateDigest) ?? [];
     const nearby = deadCoords.find(
       (c) =>
         c.action === action.action &&
-        Math.hypot(c.x - action.x!, c.y - action.y!) <= 34
+        Math.hypot(c.x - action.x!, c.y - action.y!) <= 36
     );
     if (nearby) {
       return {
@@ -431,8 +532,75 @@ export function evaluateLoopGuard(
     }
   }
 
-  // 3. Global repeat guard on consecutive unchanged screens
-  if (wm.noChangeStreak >= params.maxIdenticalRepeats && (wm.attemptsBySignature.get(sig) ?? 0) >= params.maxIdenticalRepeats) {
+  // 4. Flicker-immune dead-click check across last 5 steps (even if blinking cursor/clock changed digest!)
+  const recent = wm.recentActions ?? [];
+  const normApp = appContext.toLowerCase().trim();
+  const recentSameApp = recent.slice(-5);
+  if (isPointerClick) {
+    const recentDeadSameSig = recentSameApp.find(
+      (r) => r.sig === sig && (!r.stateChanged || r.diffPct < 1.8)
+    );
+    if (recentDeadSameSig) {
+      return {
+        allowed: false,
+        reason: `Anti-Loop Flicker-Immune: Aksi "${recentDeadSameSig.summary}" baru saja gagal/nyaris tanpa perubahan (Δ${recentDeadSameSig.diffPct}%) beberapa langkah lalu. Jangan ulangi klik ini — GANTI STRATEGI (shortcut, UIA/popup tombol lain, atau run_command).`,
+        shouldEscalateHitl: wm.strategyFailureCount >= params.maxStrategyFailures,
+        blockedSummaries,
+      };
+    }
+    if (typeof action.x === 'number' && typeof action.y === 'number') {
+      const recentDeadNearby = recentSameApp.find(
+        (r) =>
+          r.appContext.toLowerCase().trim() === normApp &&
+          r.action === action.action &&
+          (!r.stateChanged || r.diffPct < 1.8) &&
+          typeof r.x === 'number' &&
+          typeof r.y === 'number' &&
+          Math.hypot(r.x - action.x!, r.y - action.y!) <= 42
+      );
+      if (recentDeadNearby) {
+        return {
+          allowed: false,
+          reason: `Anti-Loop Spasial: Klik di (${action.x}, ${action.y}) terlalu dekat dengan klik mati terbaru di (${recentDeadNearby.x}, ${recentDeadNearby.y}) pada aplikasi yang sama (Δ${recentDeadNearby.diffPct}%). Ganti ke shortcut keyboard atau kontrol UIA/popup berbeda.`,
+          shouldEscalateHitl: wm.strategyFailureCount >= params.maxStrategyFailures,
+          blockedSummaries,
+        };
+      }
+    }
+  }
+
+  // 5. Oscillation / Ping-Pong Cycle Detector (A -> B -> A -> B)
+  if (recent.length >= 3) {
+    const r1 = recent[recent.length - 1];
+    const r2 = recent[recent.length - 2];
+    const r3 = recent[recent.length - 3];
+    if (r1.sig === r3.sig && r1.sig !== r2.sig && sig === r2.sig) {
+      return {
+        allowed: false,
+        reason: `Terdeteksi OSILASI PING-PONG (A ↔ B berulang: "${r1.summary}" ↔ "${r2.summary}"). Siklus ini DIBLOKIR — hentikan bolak-balik dan gunakan pendekatan yang benar-benar baru (shortcut, run_command, switch_window, atau ask_user).`,
+        shouldEscalateHitl: wm.strategyFailureCount >= Math.max(2, params.maxStrategyFailures - 1),
+        blockedSummaries,
+      };
+    }
+  }
+
+  // 6. Rolling window frequency cap (same signature >= 3x in last 6 steps = toggle/retry loop)
+  const lastSix = recent.slice(-6);
+  const recentSameCount = lastSix.filter((r) => r.sig === sig).length;
+  if (recentSameCount >= 3 && action.action !== 'scroll') {
+    return {
+      allowed: false,
+      reason: `Aksi dengan pola sama sudah muncul ${recentSameCount}x dalam 6 langkah terakhir. Kemungkinan besar tombol/menu hanya toggle bolak-balik tanpa progres — WAJIB ganti strategi!`,
+      shouldEscalateHitl: wm.strategyFailureCount >= params.maxStrategyFailures,
+      blockedSummaries,
+    };
+  }
+
+  // 7. Global repeat guard on consecutive unchanged screens
+  if (
+    wm.noChangeStreak >= params.maxIdenticalRepeats &&
+    (wm.attemptsBySignature.get(sig) ?? 0) >= params.maxIdenticalRepeats
+  ) {
     return {
       allowed: false,
       reason: `Aksi identik sudah diulang ${wm.attemptsBySignature.get(sig)}x saat layar tidak berubah selama ${wm.noChangeStreak} langkah berturut-turut.`,
@@ -455,6 +623,30 @@ export function recordLoopGuardOutcome(
 ): void {
   const sig = computeActionSignature(appContext, action);
   wm.attemptsBySignature.set(sig, (wm.attemptsBySignature.get(sig) ?? 0) + 1);
+
+  if (action.action === 'wait') {
+    wm.consecutiveWaits = (wm.consecutiveWaits ?? 0) + 1;
+  } else {
+    wm.consecutiveWaits = 0;
+  }
+
+  if (!Array.isArray(wm.recentActions)) {
+    wm.recentActions = [];
+  }
+  wm.recentActions.push({
+    sig,
+    action: action.action,
+    x: action.x,
+    y: action.y,
+    appContext,
+    summary,
+    stateChanged,
+    diffPct,
+    digest: stateDigest,
+  });
+  if (wm.recentActions.length > 14) {
+    wm.recentActions = wm.recentActions.slice(-14);
+  }
 
   if (!stateChanged) {
     wm.noChangeStreak += 1;
@@ -526,7 +718,7 @@ export class AgentMemoryEngine {
     try {
       if (existsSync(mdPath)) {
         const rawMd = await fs.readFile(mdPath, 'utf8');
-        if (rawMd.trim().length > 40) {
+        if (rawMd.trim().length > 0) {
           this.memoryMarkdown = rawMd;
         }
       } else {
@@ -591,8 +783,8 @@ export class AgentMemoryEngine {
   async saveMemoryMarkdown(markdown: string): Promise<AgentMemorySnapshot> {
     await this.init();
     const cleaned = scrubSensitiveText(markdown);
-    if (!cleaned || cleaned.length < 20) {
-      throw new Error('Isi MEMORY.md terlalu pendek.');
+    if (!cleaned || cleaned.length < 3) {
+      throw new Error('Isi MEMORY.md tidak boleh kosong.');
     }
     this.memoryMarkdown = cleaned;
     this.parameters = parseMemoryMarkdownParameters(cleaned);
@@ -640,16 +832,77 @@ export class AgentMemoryEngine {
   }
 
   /**
+   * Extracts ALL user-edited or newly added sections from agent-memory.md compared
+   * against DEFAULT_AGENT_MEMORY_MD so no user rule or note is ever silently ignored.
+   */
+  private extractUserCustomMarkdown(): string {
+    const stripFm = (md: string) => md.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/, '').trim();
+    const parseSections = (body: string): Array<{ title: string; content: string }> => {
+      const parts = body.split(/^##\s+/m);
+      const result: Array<{ title: string; content: string }> = [];
+      for (let i = 0; i < parts.length; i += 1) {
+        const chunk = parts[i].trim();
+        if (!chunk) continue;
+        if (i === 0 && !body.trimStart().startsWith('## ')) {
+          result.push({ title: '__intro__', content: chunk });
+        } else {
+          const nl = chunk.indexOf('\n');
+          if (nl === -1) {
+            result.push({ title: chunk.trim(), content: '' });
+          } else {
+            result.push({
+              title: chunk.slice(0, nl).trim(),
+              content: chunk.slice(nl + 1).trim(),
+            });
+          }
+        }
+      }
+      return result;
+    };
+
+    const currentBody = stripFm(this.memoryMarkdown);
+    const defaultBody = stripFm(DEFAULT_AGENT_MEMORY_MD);
+    if (!currentBody) return '';
+
+    const currentSections = parseSections(currentBody);
+    if (currentSections.length === 1 && currentSections[0].title === '__intro__') {
+      return currentBody === defaultBody ? '' : currentBody.slice(0, 1500);
+    }
+
+    const defaultMap = new Map<string, string>();
+    for (const sec of parseSections(defaultBody)) {
+      defaultMap.set(sec.title.toLowerCase(), sec.content.replace(/\s+/g, ' ').trim());
+    }
+
+    const customBlocks: string[] = [];
+    for (const sec of currentSections) {
+      if (!sec.content) continue;
+      const key = sec.title.toLowerCase();
+      const normCurrent = sec.content.replace(/\s+/g, ' ').trim();
+      const defaultContent = defaultMap.get(key);
+      const isAlwaysCustomHeading = /^(?:custom|catatan|aturan tambahan|sop kustom|profil|preferensi)/i.test(
+        sec.title
+      );
+      if (isAlwaysCustomHeading || defaultContent === undefined || defaultContent !== normCurrent) {
+        const label = sec.title === '__intro__' ? 'Catatan Utama' : `## ${sec.title}`;
+        customBlocks.push(`${label}\n${sec.content}`);
+      }
+    }
+
+    return customBlocks.join('\n\n').slice(0, 1500).trim();
+  }
+
+  /**
    * Builds a concise, context-aware operational doctrine digest extracted from MEMORY.md
    * tailored to the active application (Browser, Excel, Word/PowerPoint, Outlook, Windows OS).
    */
   buildContextualDoctrine(activeApp: string, intent: string): string {
     const tips: string[] = [
       '5 HUKUM PENALARAN (MEMORY.md):',
-      '1) Observe-Before-Act: Verifikasi jendela/tab/elemen aktif sebelum mengirim input.',
-      '2) Deterministik Sebelum Visual: Utamakan shortcut keyboard (Ctrl+L, Ctrl+T, Ctrl+Tab, Ctrl+S, Enter, Esc, Alt+Tab), element_id UIA, launch_app, atau open_url daripada menebak klik koordinat berulang.',
+      '1) Observe-Before-Act: Verifikasi jendela/tab/elemen aktif & cek POPUP/NOTIFIKASI WINDOWS sebelum mengirim input.',
+      '2) Deterministik Sebelum Visual: Utamakan shortcut keyboard (Ctrl+L, Ctrl+T, Ctrl+Tab, Ctrl+S, Enter, Esc, Alt+Tab), element_id UIA/popup, launch_app, atau open_url daripada menebak klik koordinat berulang.',
       '3) Post-Action Verification: Periksa status [TERVERIFIKASI] vs [TIDAK BERUBAH] pada riwayat. Aksi baru sukses jika layar/state benar-benar berubah.',
-      '4) Anti-Repeat & Loop Guard: Jika klik/aksi gagal mengubah layar, DILARANG mengulang klik di koordinat yang sama! Segera diagnosis (cek dialog modal, fokus jendela, atau Edit Mode) lalu GANTI STRATEGI.',
+      '4) Anti-Repeat & Loop Guard: Jika klik/aksi gagal mengubah layar atau bolak-balik A↔B, DILARANG mengulang! Diagnosis (cek dialog modal, fokus jendela, atau Edit Mode) lalu GANTI STRATEGI.',
       '5) Zero-Trust & HITL: Jangan mengeksekusi aksi destruktif massal, transfer finansial, atau kirim pesan sensitif tanpa ask_user.',
     ];
 
@@ -658,19 +911,18 @@ export class AgentMemoryEngine {
       tips.push('', winSkills.promptBlock);
     }
 
-    // Also include any custom user-added lines under "## Custom" or "## Catatan Tambahan" in MEMORY.md
-    const customSection = /^##\s+(?:Custom|Catatan|Aturan Tambahan|SOP Kustom)[^\n]*\n([\s\S]{1,1200})/im.exec(
-      this.memoryMarkdown
-    );
-    if (customSection?.[1]?.trim()) {
-      tips.push(`ATURAN TAMBAHAN PENGGUNA (MEMORY.md):\n${customSection[1].trim().slice(0, 700)}`);
+    // Include ALL user-edited or custom sections from agent-memory.md (never silently dropped)
+    const userCustomMd = this.extractUserCustomMarkdown();
+    if (userCustomMd) {
+      tips.push(`INSTRUKSI & ATURAN PENGGUNA DARI MEMORY.md (WAJIB DIPATUHI):\n${userCustomMd}`);
     }
 
     return tips.join('\n');
   }
 
   /**
-   * Pre-Action Retrieval (MEMORY.md §9.1) using the exact 4-term weighted scoring formula.
+   * Pre-Action Retrieval (MEMORY.md §9.1) using the exact 4-term weighted scoring formula
+   * plus guaranteed fallback recall for user-saved facts and verified skills.
    */
   retrieveForContext(params: {
     appContext: string;
@@ -678,9 +930,10 @@ export class AgentMemoryEngine {
     errorHint?: string;
     topK?: number;
   }): RetrievedMemoryContext {
-    const topK = params.topK ?? 3;
+    const topK = params.topK ?? 4;
     const queryText = `${params.intent} ${params.appContext} ${params.errorHint ?? ''}`.trim();
     const now = Date.now();
+    const appLower = params.appContext.toLowerCase();
 
     const scoredSkills = this.store.skills
       .map((skill) => ({
@@ -699,11 +952,28 @@ export class AgentMemoryEngine {
       .sort((a, b) => b.score - a.score);
 
     const healthySkills = scoredSkills
-      .filter((s) => s.status !== 'degraded' && s.score >= 0.24)
+      .filter((s) => s.status !== 'degraded' && s.score >= 0.18)
       .slice(0, topK);
 
+    // Fallback: guarantee user-taught or same-app verified skills are not missed due to vocabulary mismatch
+    if (healthySkills.length < 2) {
+      const includedIds = new Set(healthySkills.map((s) => s.id));
+      const fallbackSkills = scoredSkills
+        .filter(
+          (s) =>
+            !includedIds.has(s.id) &&
+            s.status === 'verified' &&
+            (s.strategy === 'taught_skill' ||
+              !s.appContext ||
+              s.appContext.toLowerCase() === 'windows' ||
+              appLower.includes(s.appContext.toLowerCase()))
+        )
+        .slice(0, 2 - healthySkills.length);
+      healthySkills.push(...fallbackSkills);
+    }
+
     const degradedWarnings = scoredSkills
-      .filter((s) => s.status === 'degraded' && s.score >= 0.28)
+      .filter((s) => s.status === 'degraded' && s.score >= 0.24)
       .slice(0, 2)
       .map(
         (s) =>
@@ -724,7 +994,7 @@ export class AgentMemoryEngine {
           now,
         }),
       }))
-      .filter((e) => e.score >= 0.24)
+      .filter((e) => e.score >= 0.18)
       .sort((a, b) => b.score - a.score)
       .slice(0, topK);
 
@@ -746,7 +1016,8 @@ export class AgentMemoryEngine {
         );
       }
     }
-    const scoredFacts = this.store.facts
+
+    const allScoredFacts = this.store.facts
       .map((f) => ({
         ...f,
         score: computeMemoryRetrievalScore({
@@ -760,11 +1031,25 @@ export class AgentMemoryEngine {
           now,
         }),
       }))
-      .filter((f) => f.score >= 0.22)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+      .sort((a, b) => b.score - a.score);
 
-    const appLower = params.appContext.toLowerCase();
+    const scoredFacts = allScoredFacts.filter((f) => f.score >= 0.16).slice(0, 4);
+
+    // Guaranteed user-fact recall: always surface up to 3 user-authored facts so personal memory is NEVER dropped
+    const factIds = new Set(scoredFacts.map((f) => f.id));
+    const userFactsFallback = allScoredFacts
+      .filter((f) => !factIds.has(f.id) && f.source === 'user')
+      .sort((a, b) => {
+        const aGeneral =
+          !a.appContext || /^(windows|umum|global|semua)$/i.test(a.appContext) || appLower.includes(a.appContext.toLowerCase());
+        const bGeneral =
+          !b.appContext || /^(windows|umum|global|semua)$/i.test(b.appContext) || appLower.includes(b.appContext.toLowerCase());
+        if (aGeneral !== bGeneral) return aGeneral ? -1 : 1;
+        return b.lastVerifiedAt - a.lastVerifiedAt;
+      })
+      .slice(0, 3);
+    scoredFacts.push(...userFactsFallback);
+
     const matchedAnchors = this.store.anchors
       .filter((a) => {
         const ac = a.appContext.toLowerCase();
@@ -776,7 +1061,8 @@ export class AgentMemoryEngine {
     if (scoredFacts.length > 0) {
       lines.push('MEMORI SEMANTIK & FAKTA LINGKUNGAN (Tier 4):');
       for (const f of scoredFacts) {
-        lines.push(`- [${f.topic}] ${f.fact}`);
+        const srcTag = f.source === 'user' ? ' [USER]' : '';
+        lines.push(`- [${f.topic}${srcTag}] ${f.fact}`);
       }
     }
 

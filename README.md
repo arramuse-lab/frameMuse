@@ -2,7 +2,7 @@
 
 **English** | [Bahasa Indonesia](README.id.md)
 
-**A Windows AI desktop agent that operates apps using your mouse and keyboard.** Type a task in the floating panel, pick a target window, and follow every step live from the same panel.
+**A Windows AI desktop agent that operates apps using your mouse and keyboard.** Anchored as a translucent **iPhone-style Liquid Glass Dynamic Island** right beneath your webcam, it stays out of your way as a compact auto-hiding icon pill and expands horizontally into a command capsule or frosted drawer whenever you need it.
 
 > Open Notepad and type three meeting agenda points. Leave the document open without saving it.
 
@@ -16,11 +16,11 @@ GitHub keeps build artifacts for 30 days. If the latest archive has expired, you
 
 ## Run your first task
 
-1. In the **API** tab, choose Gemini, OpenAI, or **Ollama / Custom**. Pick a vision-capable model, add an API key if required, then click **Simpan Pengaturan** (Save Settings) and **Uji Koneksi** (Test Connection).
-2. In the **Perintah** (Command) tab, choose a target window or screen and pick your confirmation level (**Konfirmasi tiap aksi**, **Auto PS**, or **Mode Turbo**). For a first run, enable **Konfirmasi tiap aksi** (confirm every action) and test on a blank window without personal data.
-3. Type an instruction or pick a 1-click recipe under **Harian** (Daily), **Coding**, **Desain** (Design), or **Video**. Review the prompt and target before clicking **Jalankan Agen** (Run Agent) or pressing `Ctrl+Enter`.
+1. Hover over the icon pill below your webcam (or press `Alt+Shift+M`) to expand the horizontal Liquid Glass capsule, then open the **API** tab. Choose Gemini, OpenAI, or **Ollama / Custom**, pick a vision-capable model, add an API key if required, and click **Simpan Pengaturan** (Save Settings) + **Uji Koneksi** (Test Connection).
+2. Type an instruction directly in the horizontal command bar (or open **Log** to pick a 1-click recipe under **Harian**, **Coding**, **Desain**, or **Video**). Pick a target (**Auto**, **Layar**, or **App...**) and toggle **Turbo**, **PS**, or **Izin tiap aksi** (Confirm every action — recommended for a first test on a blank window).
+3. Click **Jalan** (Run) or press `Enter`. While running, the island automatically shrinks into a **15% opacity click-through icon** beneath the webcam while keeping your physical cursor visible.
 
-Press **Stop Darurat** (`Ctrl+Shift+Esc`) to abort a run at any time, and `Alt+Shift+M` to bring the floating frameMuse panel forward from any Windows app. Actions already executed remain in effect.
+Press **Stop Darurat** (`Ctrl+Shift+Esc`) to abort a run at any time, and `Alt+Shift+M` to toggle the floating Liquid Glass island from any Windows app. Use the **Pin** button to keep the bar open or let it auto-hide back to the icon pill when idle. Actions already executed remain in effect.
 
 | Task | Example prompt |
 | --- | --- |
@@ -30,7 +30,7 @@ Press **Stop Darurat** (`Ctrl+Shift+Esc`) to abort a run at any time, and `Alt+S
 
 ## Turbo Mode & Auto-Approve
 
-Speed and approval controls are available directly in the **Perintah** tab, on the **confirmation banner** during a run, and in full detail under **API → Keamanan & Eksekusi**:
+Speed and approval controls are available directly on the horizontal capsule (**Turbo** / **PS**), on the **confirmation banner** during a run, and in full detail under **API → Keamanan & Eksekusi**:
 
 | Setting | Behavior |
 | --- | --- |
@@ -43,8 +43,11 @@ Speed and approval controls are available directly in the **Perintah** tab, on t
 - Destructive PowerShell commands (`Format-Volume`, `Clear-Disk`, `diskpart`, `shutdown`, `Remove-Item -Recurse -Force`, `Invoke-Expression`/`-enc`, credential access, `git push --force`, `git reset --hard`) are always **blocked by Zero-Trust rules**.
 - Sensitive prompts involving **CAPTCHA / human verification, login / 2FA / passwords, payments / financial transactions, and permanent deletion** always **pause for user confirmation**.
 
-## SuperAgent v4–v11 capabilities
+## SuperAgent v4–v12 capabilities
 
+- **Liquid Glass Dynamic Island UI (`v12`: `electron/agentFloatingWindow.ts`, `src/index.css`, `src/components/CursorAgentPanel.tsx`)**: Frameless translucent horizontal capsule anchored top-center below the webcam with 3 states (**icon pill**, **horizontal bar**, **frosted drawer**), auto-hide to icon when idle, **15% opacity click-through** icon while running, live cursor `(x, y)` / capture latency / memory telemetry, and an inline Windows popup alert banner.
+- **Windows Popup & Toast Reader, Fast JPEG Capture & Zero-Delay Cursor (`v12`: `electron/desktopController.ts`, `electron/cursorAgent.ts`)**: Detects Windows modal dialogs, confirmation popups, and toast notifications via Win32 + UIA (`FindPopupsAndNotices`, `ReadPopupContent`) with directly clickable `[popup-1..N]` buttons; combines direct GDI+ JPEG capture, 320ms-budget UIA, live cursor coordinates + hovered element, and popups in a single `observeDesktopFast` roundtrip; uses `winmm.dll` 1ms timer resolution so visible cursor motion completes in ~15–25ms.
+- **Anti-Loop Guard v12 & Popup-First Intelligence (`v12`: `electron/agentMemory.ts`, `electron/multiAgentOrchestrator.ts`, `electron/testTimeComputeEngine.ts`)**: Blocks `A→B→A→B` ping-pong oscillation, flicker-masked dead clicks, consecutive wait-loops, and clicks behind blocking modal dialogs; verifies true post-action state changes; and upgrades Multi-Agent Critic & TTC Verifier scoring to resolve active popups first while penalizing blocked raw coordinates.
 - **Multi-Agent Orchestration (`electron/multiAgentOrchestrator.ts`)**: Breaks goals into a verifiable Goal DAG (**Planner**), audits proposed actions before touching the OS (**Critic**), and tracks progress while inserting recovery nodes after 3 stalled attempts (**Verifier**).
 - **Set-of-Mark & Native Browser DOM Bridge (`electron/setOfMark.ts`, `electron/browserDomBridge.ts`)**: Prioritizes UIA elements as `[M1..Mn]` by focus and interactivity, executes direct WebContents `dom_action` calls, and detects CAPTCHAs for safe human handoff.
 - **4-Layer Cognitive Architecture (`v5–v6`: `reflexRouter.ts`, `semanticActionCache.ts`, `cognitiveEngine.ts`, `metaCognition.ts`)**: Adds a zero-latency **System-0 Reflex Router** (`<50ms` deterministic launch/URL/diagnostics), **System-0.5 Semantic Action Cache** (`<15ms` verified replay), delta-aware context compression, Bayesian strategy bandit, and dual-model escalation.
@@ -56,7 +59,7 @@ Speed and approval controls are available directly in the **Perintah** tab, on t
 
 ## Memory and privacy
 
-In the **Memori** tab, open **Profil Lokal Muse** to manage response style and preferences. Under **6-Tier MEMORY.md**, you can teach new procedures, inspect stored facts, and delete incorrect entries.
+In the **Memori** tab, open **Profil Lokal Muse** to manage response style and personal facts (with a dedicated toggle to allow or block sharing local profile notes with cloud providers). Under **6-Tier MEMORY.md**, you can edit custom `##` sections directly, teach new procedures, inspect stored facts, and delete incorrect entries—all non-empty `MEMORY.md` files and custom sections are read reliably on Windows and recalled automatically during runs.
 
 - **On device**, frameMuse stores profiles, learned notes, custom playbooks, and schedules inside Electron's `userData` directory. These files are unencrypted—do not store passwords, API keys, or sensitive data there.
 - **With cloud models**, prompts, screenshots, window metadata, and task context may be sent to your chosen AI provider. This context can include learned facts and procedures, clipboard text, or PowerShell output.

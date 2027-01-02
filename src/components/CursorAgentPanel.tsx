@@ -1,17 +1,22 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
+  BellRing,
   Bot,
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
-  Minus,
   Monitor,
   MousePointerClick,
+  Pin,
+  PinOff,
   Play,
   RefreshCw,
   RotateCcw,
@@ -32,6 +37,8 @@ import type {
   CursorAgentTargetMode,
   DailyTaskRecipe,
   DesktopWindowInfo,
+  IslandMode,
+  IslandStateSnapshot,
   LearningChange,
   MuseLearning,
   MuseMemory,
@@ -44,6 +51,7 @@ import {
   fetchAgentMemorySnapshot,
   fetchCursorAgentConfig,
   fetchCursorAgentState,
+  fetchIslandState,
   createKnowledgePlaybook,
   createScheduledTask,
   fetchCognitiveStats,
@@ -70,6 +78,8 @@ import {
   runAgentMemoryConsolidation,
   runWindowControl,
   sendCursorAgentApproval,
+  setIslandUiMode,
+  subscribeIslandState,
   teachNewAgentSkill,
   testCursorAgentProvider,
   updateAgentMemoryMarkdown,
@@ -98,7 +108,7 @@ const QUICK_PROMPTS = [
 ];
 
 interface CursorAgentPanelProps {
-  /** Rendered inside the always-on-top floating window instead of docked in the browser. */
+  /** Rendered inside the always-on-top webcam Dynamic Island floating window. */
   floating?: boolean;
 }
 
@@ -115,6 +125,13 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     () => (floating ? undefined : tabs.find((t) => t.id === activeTabId) ?? tabs[0]),
     [floating, tabs, activeTabId]
   );
+
+  const [islandState, setIslandState] = useState<IslandStateSnapshot>({
+    mode: floating ? 'bar' : 'drawer',
+    autoHide: true,
+    pinned: false,
+    dimmed: false,
+  });
 
   const [subTab, setSubTab] = useState<'run' | 'memory' | 'evolution' | 'config'>('run');
   const [cogStats, setCogStats] = useState<Awaited<ReturnType<typeof fetchCognitiveStats>>>(null);
@@ -169,6 +186,20 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [saving, setSaving] = useState(false);
   const savedProfile = useRef<MuseMemory | undefined>(undefined);
 
+  const changeIslandState = (patch: { mode?: IslandMode; autoHide?: boolean; pinned?: boolean }) => {
+    setIslandState((prev) => ({
+      ...prev,
+      ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+      ...(patch.autoHide !== undefined ? { autoHide: patch.autoHide } : {}),
+      ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+    }));
+    if (floating && isElectron) {
+      void setIslandUiMode(patch)
+        .then((next) => setIslandState(next))
+        .catch(() => undefined);
+    }
+  };
+
   async function openMemory() {
     setSubTab('memory');
     void hydrateMemory();
@@ -176,10 +207,27 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     try {
       savedProfile.current = await window.frameMuse!.readMuseMemory();
       setProfile(savedProfile.current);
+      setNotice('');
     } catch {
       setNotice('Gagal membaca profil lokal.');
     }
   }
+
+  const selectDrawerTab = (tab: 'run' | 'memory' | 'evolution' | 'config') => {
+    if (floating && islandState.mode === 'drawer' && subTab === tab) {
+      changeIslandState({ mode: 'bar' });
+      return;
+    }
+    setSubTab(tab);
+    if (tab === 'memory') {
+      void openMemory();
+    } else if (tab === 'evolution') {
+      void hydrateEvolution();
+    }
+    if (floating) {
+      changeIslandState({ mode: 'drawer' });
+    }
+  };
 
   async function persist(value: MuseMemory) {
     setSaving(true);
@@ -222,6 +270,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const [turboMode, setTurboMode] = useState(false);
   const [autoApprovePowerShell, setAutoApprovePowerShell] = useState(false);
   const [autoApproveConfirmations, setAutoApproveConfirmations] = useState(false);
+  const [shareProfileWithCloud, setShareProfileWithCloud] = useState(false);
   const [keepHostVisible, setKeepHostVisible] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'balanced' | 'high' | 'extra_high'>('extra_high');
   const [lockConfiguredModel, setLockConfiguredModel] = useState(true);
@@ -251,6 +300,23 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     if (!isRunning) void refreshLearning();
   }, [isRunning]);
 
+  useEffect(() => {
+    if (!floating || !isElectron) return undefined;
+    void fetchIslandState()
+      .then((st) => setIslandState(st))
+      .catch(() => undefined);
+    return subscribeIslandState((st) => setIslandState(st));
+  }, [floating, isElectron]);
+
+  useEffect(() => {
+    if (agentState.status === 'waiting-approval' || agentState.status === 'waiting-user') {
+      setSubTab('run');
+      if (floating) {
+        setIslandState((prev) => ({ ...prev, mode: 'drawer', dimmed: false }));
+      }
+    }
+  }, [agentState.status, floating]);
+
   const localLessons = learning?.active && !activeTab?.isIncognito ? learning.lessons : [];
   const compact = localLessons.some(l => l.key === 'length' && l.text.includes('ringkas'));
   const favorites = localLessons.filter(l => (l.uses ?? 0) >= 2)
@@ -262,7 +328,10 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     setTurboMode(Boolean(cfg.turboMode));
     setAutoApprovePowerShell(Boolean(cfg.autoApprovePowerShell));
     setAutoApproveConfirmations(Boolean(cfg.autoApproveConfirmations));
+    setShareProfileWithCloud(Boolean(cfg.shareProfileWithCloud));
     setKeepHostVisible(cfg.keepHostVisible);
+    setReasoningEffort(cfg.reasoningEffort ?? 'extra_high');
+    setLockConfiguredModel(cfg.lockConfiguredModel !== false);
   };
 
   const hydrateConfig = async () => {
@@ -321,7 +390,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
     if (res.ok && res.snapshot) {
       setMemorySnapshot(res.snapshot);
       setMemoryMdDraft(res.snapshot.memoryMarkdown);
-      pushToast('Doktrin MEMORY.md berhasil diperbarui & parameter diterapkan.', 'success');
+      pushToast('Doktrin MEMORY.md berhasil diperbarui & langsung dibaca agen.', 'success');
     } else {
       pushToast(res.error ?? 'Gagal menyimpan MEMORY.md.', 'error');
     }
@@ -422,6 +491,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       turboMode,
       autoApprovePowerShell,
       autoApproveConfirmations,
+      shareProfileWithCloud,
       keepHostVisible,
       reasoningEffort,
       lockConfiguredModel,
@@ -436,6 +506,21 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       pushToast('Pengaturan API Agen Kursor berhasil disimpan.', 'success');
     } else {
       pushToast(res.error ?? 'Gagal menyimpan pengaturan agen.', 'error');
+    }
+  };
+
+  const handleToggleShareProfileWithCloud = async (next: boolean) => {
+    setShareProfileWithCloud(next);
+    const res = await updateCursorAgentConfig({ shareProfileWithCloud: next });
+    if (res.ok && res.config) {
+      setConfig(res.config);
+      syncFormFlagsFromConfig(res.config);
+      pushToast(
+        next
+          ? 'Profil & Memori lokal (Soul/Memory) kini dibaca juga oleh Gemini/OpenAI.'
+          : 'Profil lokal hanya digunakan untuk model lokal (127.0.0.1).',
+        next ? 'success' : 'info'
+      );
     }
   };
 
@@ -504,7 +589,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       syncFormFlagsFromConfig(res.config);
       pushToast(
         next
-          ? 'Mode Turbo aktif: PowerShell & aksi rutin otomatis disetujui (perintah destruktif fatal & CAPTCHA tetap terlindungi).'
+          ? 'Mode Turbo aktif: PowerShell & aksi rutin otomatis disetujui.'
           : 'Mode Turbo dimatikan.',
         next ? 'success' : 'info'
       );
@@ -544,13 +629,15 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       if (saving) return;
       const key = /soul|mulai sekarang/i.test(note[1]) ? 'soul' : 'memory';
       setField(key);
+      setMemoryView('profile');
       setSubTab('memory');
+      if (floating) changeIslandState({ mode: 'drawer' });
       try {
         if (profile && profile !== savedProfile.current) {
-          setNotice("Simpan perubahan profil sebelum menambahkan catatan.");
+          setNotice('Simpan perubahan profil sebelum menambahkan catatan.');
           return;
         }
-        const current = profile ?? await window.frameMuse!.readMuseMemory();
+        const current = profile ?? (await window.frameMuse!.readMuseMemory());
         savedProfile.current = current;
         setProfile(current);
         const text = note[2].trim().replace(/\s+/g, ' ');
@@ -580,7 +667,10 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
       activeTabTitle: activeTab?.title,
     });
     if (!res.ok) {
-      if (!activeProviderReady && res.error?.includes('API Key')) setSubTab('config');
+      if (!activeProviderReady && res.error?.includes('API Key')) {
+        setSubTab('config');
+        if (floating) changeIslandState({ mode: 'drawer' });
+      }
       pushToast(res.error ?? 'Gagal memulai Agen Kursor.', 'error');
     } else if (!res.runId) {
       setPrompt('');
@@ -638,72 +728,346 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
   const statusMeta = useMemo(() => {
     switch (agentState.status) {
       case 'running':
-        return { label: `Berjalan (${agentState.stepCount}/${agentState.maxSteps})`, cls: 'bg-[var(--accent-soft)] text-[var(--accent)]' };
+        return {
+          label: `Jalan ${agentState.stepCount}/${agentState.maxSteps}`,
+          dot: 'bg-sky-400 liquid-pulse-dot',
+          cls: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+        };
       case 'waiting-approval':
-        return { label: 'Menunggu Izin', cls: 'bg-[var(--warning-bg)] text-[var(--warning)]' };
+        return {
+          label: 'Menunggu Izin',
+          dot: 'bg-amber-400 animate-pulse',
+          cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+        };
       case 'waiting-user':
-        return { label: 'Menunggu Jawaban', cls: 'bg-[var(--warning-bg)] text-[var(--warning)]' };
+        return {
+          label: 'Butuh Jawaban',
+          dot: 'bg-amber-400 animate-pulse',
+          cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+        };
       case 'completed':
-        return { label: 'Selesai', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' };
+        return {
+          label: 'Selesai',
+          dot: 'bg-emerald-400',
+          cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+        };
       case 'stopped':
-        return { label: 'Dihentikan', cls: 'bg-[var(--bg-subtle)] text-[var(--fg-secondary)]' };
+        return {
+          label: 'Berhenti',
+          dot: 'bg-slate-400',
+          cls: 'bg-slate-500/15 text-[var(--fg-secondary)]',
+        };
       case 'error':
-        return { label: 'Gagal', cls: 'bg-red-500/15 text-red-600 dark:text-red-400' };
+        return {
+          label: 'Gagal',
+          dot: 'bg-red-500',
+          cls: 'bg-red-500/15 text-red-600 dark:text-red-400',
+        };
       default:
-        return { label: 'Siap', cls: 'bg-[var(--bg-subtle)] text-[var(--fg-secondary)]' };
+        return {
+          label: 'Siap',
+          dot: activeProviderReady ? 'bg-emerald-400' : 'bg-amber-400',
+          cls: 'bg-black/5 dark:bg-white/10 text-[var(--fg-secondary)]',
+        };
     }
-  }, [agentState.status, agentState.stepCount, agentState.maxSteps]);
+  }, [agentState.status, agentState.stepCount, agentState.maxSteps, activeProviderReady]);
+
+  const totalMemoryCount =
+    memorySnapshot.skills.length +
+    memorySnapshot.episodes.length +
+    (memorySnapshot.facts?.length ?? 0);
+
+  const drawerOpen = !floating || islandState.mode === 'drawer';
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = drawerRef.current;
+    if (!el) return;
+    el.querySelectorAll<HTMLElement>('.overflow-y-auto').forEach((node) => {
+      node.scrollTop = 0;
+    });
+  }, [subTab, memoryView, drawerOpen]);
+
+  // ── Mode 1: Auto-Hide Webcam Liquid Glass Icon Pill ─────────────────────
+  if (floating && islandState.mode === 'icon') {
+    return (
+      <div className="flex w-full items-start justify-center pt-0.5">
+        <button
+          type="button"
+          onClick={() => changeIslandState({ mode: 'bar' })}
+          aria-label="Buka frameMuse Liquid Island"
+          title="Klik atau arahkan kursor untuk membuka frameMuse (Alt+Shift+M)"
+          className="liquid-glass-orb liquid-island-enter flex h-11 items-center gap-2 rounded-full px-3 text-white"
+        >
+          <span className="relative flex h-7 w-7 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-500 shadow-[0_2px_10px_rgba(56,189,248,0.55)]">
+            <Bot className="h-3.5 w-3.5 text-white" />
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[#0c0e14] ${statusMeta.dot}`}
+            />
+          </span>
+          {isRunning ? (
+            <span className="pr-1 font-mono text-[10.5px] font-semibold tracking-tight text-sky-200 tabular-nums">
+              {agentState.stepCount}/{agentState.maxSteps}
+            </span>
+          ) : null}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <aside
       aria-label="Panel Agen Kursor AI"
       className={
         floating
-          ? 'flex h-full w-full flex-col overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)]'
+          ? 'flex h-full w-full max-w-[952px] flex-col items-center overflow-hidden bg-transparent'
           : 'fm-enter z-30 flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-md)]'
       }
     >
-      {/* Header (drag handle when floating) */}
+      {/* ── Mode 2: Horizontal iPhone Liquid Glass Dynamic Island Capsule ─── */}
       <div
-        className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3"
+        className={
+          floating
+            ? 'liquid-glass-capsule liquid-island-enter flex w-full shrink-0 items-center gap-1.5 rounded-full px-2 py-1.5'
+            : 'flex w-full shrink-0 flex-col gap-2 border-b border-[var(--border-hairline)] px-3 py-2.5'
+        }
         style={floating ? ({ WebkitAppRegion: 'drag' } as CSSProperties) : undefined}
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent)]">
-            <Bot className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
-                Agen Kursor AI
-              </h2>
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${statusMeta.cls}`}>
-                {statusMeta.label}
-              </span>
-            </div>
-            <p className="truncate text-[11px] text-[var(--fg-muted)]">
-              {floating
-                ? 'Melayang · 15% saat jalan · kursor terlihat'
-                : 'Kontrol kursor & aplikasi Windows via Gemini / ChatGPT'}
-            </p>
-          </div>
-        </div>
+        {/* Left: Muse Liquid Orb (click collapses to icon under webcam) */}
+        <button
+          type="button"
+          onClick={() => {
+            if (floating) changeIslandState({ mode: 'icon' });
+          }}
+          style={floating ? ({ WebkitAppRegion: 'no-drag' } as CSSProperties) : undefined}
+          title={floating ? 'Sembunyikan ke ikon bawah webcam (Alt+Shift+M)' : 'Agen Kursor AI'}
+          aria-label="Sembunyikan ke ikon bawah webcam"
+          className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white shadow-[0_4px_14px_rgba(37,99,235,0.45),inset_0_1px_1px_rgba(255,255,255,0.5)] transition-transform hover:scale-105 active:scale-95"
+        >
+          <Bot className="h-4 w-4" />
+          <span
+            className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white/90 dark:ring-[#121620] ${statusMeta.dot}`}
+          />
+        </button>
 
+        {/* Center: Inline Horizontal Command Input / Live Running Ticker */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleStart();
+          }}
+          style={floating ? ({ WebkitAppRegion: 'no-drag' } as CSSProperties) : undefined}
+          className="flex min-w-0 flex-1 items-center gap-1.5"
+        >
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={() => selectDrawerTab('run')}
+              className="liquid-glass-pill flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full px-3 text-left"
+            >
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-500" />
+              <span className="truncate text-[12px] font-medium text-[var(--fg-primary)]">
+                {agentState.currentSubgoal || agentState.prompt || 'Mengoperasikan Windows...'}
+              </span>
+              <span className="ml-auto shrink-0 rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-600 dark:text-sky-300 tabular-nums">
+                {agentState.stepCount}/{agentState.maxSteps}
+                {agentState.lastCaptureMs ? ` · ${agentState.lastCaptureMs}ms` : ''}
+              </span>
+              {(agentState.activePopups?.length ?? 0) > 0 ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                  <BellRing className="h-3 w-3" />
+                  <span>{agentState.activePopups!.length}</span>
+                </span>
+              ) : null}
+            </button>
+          ) : (
+            <input
+              type="text"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder="Perintahkan frameMuse... (CapCut, Word, /ingat ...)"
+              aria-label="Perintah Agen Kursor AI"
+              className="liquid-glass-pill h-9 min-w-[200px] flex-1 rounded-full px-3.5 text-[12.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-sky-500/70 focus:outline-none"
+            />
+          )}
+
+          {/* Compact Target Mode Pill */}
+          <select
+            aria-label="Mode target layar"
+            value={targetMode}
+            disabled={isRunning}
+            onChange={(e) => {
+              const nextMode = e.target.value as CursorAgentTargetMode;
+              setTargetMode(nextMode);
+              if (nextMode === 'window' && floating) {
+                void refreshWindows();
+                setSubTab('run');
+                changeIslandState({ mode: 'drawer' });
+              }
+            }}
+            className="liquid-glass-pill h-9 w-[74px] shrink-0 cursor-pointer rounded-full px-2 text-[11px] font-medium text-[var(--fg-primary)] focus:outline-none disabled:opacity-50"
+          >
+            <option value="auto">Auto</option>
+            <option value="screen">Layar</option>
+            <option value="window">App...</option>
+            {!floating ? <option value="active-tab">Tab</option> : null}
+          </select>
+
+          {/* Quick Turbo & Auto-PS Pills */}
+          <button
+            type="button"
+            onClick={() => void handleToggleTurbo()}
+            title="Mode Turbo: kecepatan kilat + auto-approve PowerShell & aksi rutin"
+            className={`flex h-9 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold transition-all ${
+              config.turboMode
+                ? 'border-amber-400/70 bg-amber-400/20 text-amber-700 shadow-[0_2px_10px_rgba(245,158,11,0.25)] dark:text-amber-200'
+                : 'liquid-glass-pill text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{config.turboMode ? 'Turbo' : 'Turbo'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleAutoPs()}
+            title="Auto-Approve perintah PowerShell non-destruktif"
+            className={`flex h-9 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold transition-all ${
+              config.autoApprovePowerShell || config.turboMode
+                ? 'border-emerald-400/70 bg-emerald-500/18 text-emerald-700 dark:text-emerald-300'
+                : 'liquid-glass-pill text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">PS</span>
+          </button>
+
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={() => void handleStop()}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-gradient-to-r from-red-500 to-rose-600 px-3.5 text-[11.5px] font-semibold text-white shadow-[0_4px_14px_rgba(239,68,68,0.45)] transition-transform hover:brightness-105 active:scale-95"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="liquid-glass-btn-primary flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[11.5px] font-semibold"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span>Jalan</span>
+            </button>
+          )}
+        </form>
+
+        {/* Right: Segmented Liquid Glass Drawer Tabs & Window Controls */}
         <div
           className="flex shrink-0 items-center gap-1"
           style={floating ? ({ WebkitAppRegion: 'no-drag' } as CSSProperties) : undefined}
         >
-          {floating ? (
+          <div className="liquid-glass-pill flex items-center gap-0.5 rounded-full p-0.5">
             <button
               type="button"
-              onClick={() => void runWindowControl('minimize')}
-              aria-label="Perkecil jendela Agen Kursor AI"
-              title="Perkecil"
-              className="fm-transition flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+              onClick={() => selectDrawerTab('run')}
+              title="Log, Resep 1-Klik & Telemetri"
+              className={`flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-all ${
+                drawerOpen && subTab === 'run'
+                  ? 'liquid-glass-pill-active text-[var(--fg-primary)]'
+                  : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+              }`}
             >
-              <Minus className="h-3.5 w-3.5" />
+              <MousePointerClick className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Log</span>
             </button>
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => selectDrawerTab('memory')}
+              title="Memori 6-Tier, MEMORY.md & Profil Lokal"
+              className={`flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-all disabled:opacity-45 ${
+                drawerOpen && subTab === 'memory'
+                  ? 'liquid-glass-pill-active text-[var(--fg-primary)]'
+                  : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+              }`}
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Memori</span>
+              {totalMemoryCount > 0 ? (
+                <span className="rounded-full bg-sky-500/20 px-1.5 font-mono text-[9.5px] font-semibold text-sky-600 dark:text-sky-300">
+                  {totalMemoryCount}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              onClick={() => selectDrawerTab('evolution')}
+              title="Evolusi, Benchmark & Automasi"
+              className={`flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-all ${
+                drawerOpen && subTab === 'evolution'
+                  ? 'liquid-glass-pill-active text-[var(--fg-primary)]'
+                  : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Evolusi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectDrawerTab('config')}
+              title="Pengaturan API Key & Kecerdasan"
+              className={`relative flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-all ${
+                drawerOpen && subTab === 'config'
+                  ? 'liquid-glass-pill-active text-[var(--fg-primary)]'
+                  : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">API</span>
+              {!activeProviderReady ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              ) : null}
+            </button>
+          </div>
+
+          {floating ? (
+            <>
+              <button
+                type="button"
+                onClick={() => changeIslandState({ pinned: !islandState.pinned })}
+                title={
+                  islandState.pinned
+                    ? 'Disematkan (klik untuk aktifkan Auto-Hide ke ikon bawah webcam)'
+                    : 'Auto-Hide aktif (klik untuk sematkan agar tidak menutup otomatis)'
+                }
+                aria-label="Toggle Pin / Auto-Hide"
+                className={`flex h-8 w-8 items-center justify-center rounded-full border transition-all ${
+                  islandState.pinned
+                    ? 'border-sky-400/60 bg-sky-500/18 text-sky-600 dark:text-sky-300'
+                    : 'liquid-glass-pill text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                }`}
+              >
+                {islandState.pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  changeIslandState({ mode: islandState.mode === 'drawer' ? 'bar' : 'drawer' })
+                }
+                title={islandState.mode === 'drawer' ? 'Ringkas ke bar horizontal' : 'Buka panel detail'}
+                aria-label="Toggle panel detail"
+                className="liquid-glass-pill flex h-8 w-8 items-center justify-center rounded-full text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              >
+                {islandState.mode === 'drawer' ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </>
           ) : null}
+
           <button
             type="button"
             onClick={() => {
@@ -715,224 +1079,355 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
             }}
             aria-label="Tutup Agen Kursor AI"
             title={floating ? 'Tutup aplikasi' : 'Tutup panel'}
-            className="fm-transition flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--fg-secondary)] hover:bg-red-500/10 hover:text-red-600"
+            className="liquid-glass-pill flex h-8 w-8 items-center justify-center rounded-full text-[var(--fg-secondary)] hover:border-red-400/50 hover:bg-red-500/15 hover:text-red-500"
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Sub-navigation tabs */}
-      <div className="flex items-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5">
-        <button
-          type="button"
-          onClick={() => setSubTab('run')}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
-            subTab === 'run'
-              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
-              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-          }`}
+      {/* ── Mode 3: Frosted Liquid Glass Dropdown Drawer ─────────────────── */}
+      {drawerOpen ? (
+        <div
+          ref={drawerRef}
+          className={
+            floating
+              ? 'liquid-glass-drawer liquid-island-enter mt-2 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[26px]'
+              : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+          }
         >
-          <MousePointerClick className="h-3.5 w-3.5" />
-          <span>Perintah</span>
-        </button>
-        <button
-          type="button"
-          disabled={isRunning}
-          onClick={() => void openMemory()}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium disabled:opacity-50 ${
-            subTab === 'memory'
-              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
-              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-          }`}
-        >
-          <Brain className="h-3.5 w-3.5" />
-          <span>Memori</span>
-          {memorySnapshot.skills.length + memorySnapshot.episodes.length > 0 ? (
-            <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-[var(--accent)]">
-              {memorySnapshot.skills.length + memorySnapshot.episodes.length}
-            </span>
-          ) : null}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setSubTab('evolution');
-            void hydrateEvolution();
-          }}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
-            subTab === 'evolution'
-              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
-              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span>Evolusi</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('config')}
-          className={`fm-transition flex flex-1 items-center justify-center gap-1 rounded-[7px] px-2 py-1.5 text-[11.5px] font-medium ${
-            subTab === 'config'
-              ? 'bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[var(--shadow-sm)]'
-              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-          }`}
-        >
-          <KeyRound className="h-3.5 w-3.5" />
-          <span>API</span>
-          {!activeProviderReady ? (
-            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-          ) : null}
-        </button>
-      </div>
-
-      {subTab === 'memory' && memoryView === 'profile' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4 text-xs">
-          <div className="grid grid-cols-2 gap-1 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
-            <button
-              type="button"
-              onClick={() => setMemoryView('adaptive')}
-              className="rounded-[6px] px-2 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-            >
-              6-Tier MEMORY.md
-            </button>
-            <button
-              type="button"
-              onClick={() => setMemoryView('profile')}
-              className="rounded-[6px] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--fg-primary)] shadow-sm"
-            >
-              Profil Lokal Muse
-            </button>
-          </div>
-          {learning && (
-            <section className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-              <label className="flex items-center gap-2 font-semibold">
-                <input type="checkbox" checked={learning.active}
-                  onChange={e => void refreshLearning({ active: e.target.checked })} />
-                Belajar otomatis di perangkat ini
-              </label>
-              <p className="leading-relaxed text-[var(--fg-secondary)]">
-                Muse mengenali preferensi dari pesan, jawaban klarifikasi, dan aplikasi yang digunakan agen.
-                Maksimal 40 catatan. Jeda untuk menghentikan pencatatan dan pemakaian hasil belajar.
-              </p>
-              <details>
-                <summary className="cursor-pointer font-medium">Hasil belajar ({learning.lessons.length})</summary>
-                {learning.lessons.length === 0 && <p className="mt-2">Coba tulis “Saya suka desain minimalis” atau “Jawab lebih ringkas”.</p>}
-                {[...learning.lessons].reverse().map(item => (
-                  <div key={item.key} className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
-                    <span className="break-words"><strong>{item.field === 'soul' ? 'Soul' : 'Memory'}</strong> · {item.text}
-                      {item.uses ? ' · ' + item.uses + ' tugas' : ''}</span>
-                    <button className="shrink-0 underline" onClick={() => void refreshLearning({ forget: item.key })}>Lupakan</button>
-                  </div>
-                ))}
-                {learning.lessons.length > 0 && <button className="mt-3 text-red-500" onClick={() => {
-                  if (window.confirm('Hapus seluruh hasil belajar otomatis? Dokumen manual tetap tersimpan.')) void refreshLearning({ clear: true });
-                }}>Hapus semua hasil belajar</button>}
-              </details>
-            </section>
-          )}
-          {notice && <p role="status">{notice}</p>}
-          {profile && <>
-            <div className="flex items-center justify-between">
-              <select aria-label="Dokumen Muse" className="rounded bg-[var(--bg-canvas)] p-2"
-                value={field} onChange={e => setField(e.target.value as typeof field)}>
-                <option value="memory">Memory · fakta</option>
-                <option value="soul">Soul · gaya &amp; kebiasaan</option>
-              </select>
-              <label className="cursor-pointer underline">Impor .md / .txt
-                <input type="file" hidden accept=".md,.txt" disabled={saving} onChange={async e => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (!file) return;
-                  if (file.size > 2_000_000) return setNotice('Berkas terlalu besar.');
-                  try {
-                    const text = (await file.text()).replace(/^> \*\*About this file\.\*\*[^\n]*\n\s*/, '');
-                    setProfile({ ...profile, [field]: text });
-                    setNotice('Impor mengganti isi dokumen ini. Tekan Simpan untuk menerapkan.');
-                  } catch { setNotice('Gagal membaca berkas.'); }
-                }} />
-              </label>
-            </div>
-            <textarea aria-label="Isi dokumen" spellCheck={false} disabled={saving} value={profile[field]}
-              onChange={e => { setProfile({ ...profile, [field]: e.target.value }); setNotice('Perubahan belum disimpan.'); }}
-              className="min-h-32 flex-1 resize-none rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 leading-relaxed" />
-            <p>Dokumen manual terpisah dari hasil belajar. Hapus baris lalu simpan untuk melupakan.</p>
-            <label><input type="checkbox" checked={profile.enabled} disabled={saving}
-              onChange={e => { setProfile({ ...profile, enabled: e.target.checked }); setNotice('Perubahan belum disimpan.'); }} /> Gunakan juga cuplikan dokumen manual untuk model lokal.</label>
-            <p>Profil tanpa enkripsi. Hanya model di 127.0.0.1 atau [::1] menerima konteks lokal. Penyedia daring tetap menerima perintah tugas dan tangkapan layar.</p>
-            <button disabled={saving} className="rounded-lg bg-[var(--accent)] p-2 text-[var(--accent-fg)]"
-              onClick={() => void persist(profile)}>Simpan profil</button>
-          </>}
-        </div>
-      ) : subTab === 'run' ? (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* Active Provider & Target Controls */}
-          <div className="flex flex-col gap-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3.5 py-3">
-            {!isElectron ? (
-              <div className="rounded-[8px] border border-[var(--border-strong)] bg-[var(--warning-bg)] px-3 py-2 text-[11.5px] leading-[1.5] text-[var(--warning)]">
-                Kontrol kursor Windows &amp; pembukaan aplikasi <code className="font-mono">.exe</code> berjalan pada versi desktop Electron Windows (<code className="font-mono">.exe</code>).
-              </div>
-            ) : null}
-
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span
-                  className={`h-2 w-2 shrink-0 rounded-full ${
-                    activeProviderReady ? 'bg-emerald-500' : 'bg-amber-500'
-                  }`}
-                />
-                <span className="truncate font-mono text-[11px] text-[var(--fg-secondary)]">
-                  {activeProviderLabel}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSubTab('config')}
-                className="fm-transition inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
-              >
-                <Settings2 className="h-3 w-3" />
-                <span>{activeProviderReady ? 'Ganti API' : 'Isi API Key'}</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2">
-              <div className="flex items-center gap-1.5">
-                <label
-                  htmlFor="agent-target-mode"
-                  className="shrink-0 text-[11px] font-medium text-[var(--fg-secondary)]"
-                >
-                  Target:
+          {subTab === 'memory' && memoryView === 'profile' ? (
+            <div className="fm-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="liquid-glass-pill grid w-64 grid-cols-2 gap-1 rounded-full p-1">
+                  <button
+                    type="button"
+                    onClick={() => setMemoryView('adaptive')}
+                    className="rounded-full px-2.5 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  >
+                    6-Tier MEMORY.md
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMemoryView('profile')}
+                    className="liquid-glass-pill-active rounded-full px-2.5 py-1 text-[11px] font-semibold text-[var(--fg-primary)]"
+                  >
+                    Profil Lokal Muse
+                  </button>
+                </div>
+                <label className="liquid-glass-pill flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-[11px] font-medium text-[var(--fg-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={shareProfileWithCloud}
+                    onChange={(e) => void handleToggleShareProfileWithCloud(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-sky-500"
+                  />
+                  <span>Izinkan Gemini/OpenAI membaca Profil &amp; Memori ini</span>
                 </label>
-                <select
-                  id="agent-target-mode"
-                  value={targetMode}
-                  disabled={isRunning}
-                  onChange={(e) => setTargetMode(e.target.value as CursorAgentTargetMode)}
-                  className="min-w-0 flex-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
-                >
-                  <option value="auto">
-                    {floating
-                      ? 'Otomatis (Layar Penuh / Jendela / Buka App)'
-                      : 'Otomatis (App / Tab Aktif / Buka App)'}
-                  </option>
-                  <option value="screen">Layar Penuh Windows (Desktop &amp; Taskbar)</option>
-                  <option value="window">Pilih Jendela Aplikasi Windows...</option>
-                  {!floating ? <option value="active-tab">Tab Web Aktif di frameMuse</option> : null}
-                </select>
+              </div>
+              {learning && (
+                <section className="liquid-glass-card space-y-2 rounded-2xl p-3">
+                  <label className="flex items-center gap-2 font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={learning.active}
+                      onChange={(e) => void refreshLearning({ active: e.target.checked })}
+                    />
+                    Belajar otomatis di perangkat ini
+                  </label>
+                  <p className="leading-relaxed text-[var(--fg-secondary)]">
+                    Muse mengenali preferensi dari pesan, jawaban klarifikasi, dan aplikasi yang digunakan agen.
+                    Maksimal 40 catatan. Jeda untuk menghentikan pencatatan dan pemakaian hasil belajar.
+                  </p>
+                  <details>
+                    <summary className="cursor-pointer font-medium">
+                      Hasil belajar ({learning.lessons.length})
+                    </summary>
+                    {learning.lessons.length === 0 && (
+                      <p className="mt-2">
+                        Coba tulis “Saya suka desain minimalis” atau “Jawab lebih ringkas”.
+                      </p>
+                    )}
+                    {[...learning.lessons].reverse().map((item) => (
+                      <div
+                        key={item.key}
+                        className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2"
+                      >
+                        <span className="break-words">
+                          <strong>{item.field === 'soul' ? 'Soul' : 'Memory'}</strong> · {item.text}
+                          {item.uses ? ' · ' + item.uses + ' tugas' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="shrink-0 underline"
+                          onClick={() => void refreshLearning({ forget: item.key })}
+                        >
+                          Lupakan
+                        </button>
+                      </div>
+                    ))}
+                    {learning.lessons.length > 0 && (
+                      <button
+                        type="button"
+                        className="mt-3 text-red-500"
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              'Hapus seluruh hasil belajar otomatis? Dokumen manual tetap tersimpan.'
+                            )
+                          ) {
+                            void refreshLearning({ clear: true });
+                          }
+                        }}
+                      >
+                        Hapus semua hasil belajar
+                      </button>
+                    )}
+                  </details>
+                </section>
+              )}
+              {notice && (
+                <p role="status" className="font-medium text-sky-600 dark:text-sky-300">
+                  {notice}
+                </p>
+              )}
+              {profile && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <select
+                      aria-label="Dokumen Muse"
+                      className="liquid-glass-pill rounded-full px-3 py-1.5"
+                      value={field}
+                      onChange={(e) => setField(e.target.value as typeof field)}
+                    >
+                      <option value="memory">Memory · fakta</option>
+                      <option value="soul">Soul · gaya &amp; kebiasaan</option>
+                    </select>
+                    <label className="cursor-pointer font-medium text-sky-600 underline dark:text-sky-300">
+                      Impor .md / .txt
+                      <input
+                        type="file"
+                        hidden
+                        accept=".md,.txt"
+                        disabled={saving}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          if (file.size > 2_000_000) return setNotice('Berkas terlalu besar.');
+                          try {
+                            const text = (await file.text()).replace(
+                              /^> \*\*About this file\.\*\*[^\n]*\n\s*/,
+                              ''
+                            );
+                            setProfile({ ...profile, [field]: text });
+                            setNotice('Impor mengganti isi dokumen ini. Tekan Simpan untuk menerapkan.');
+                          } catch {
+                            setNotice('Gagal membaca berkas.');
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <textarea
+                    aria-label="Isi dokumen"
+                    spellCheck={false}
+                    disabled={saving}
+                    value={profile[field]}
+                    onChange={(e) => {
+                      setProfile({ ...profile, [field]: e.target.value });
+                      setNotice('Perubahan belum disimpan.');
+                    }}
+                    className="liquid-glass-card min-h-32 flex-1 resize-none rounded-2xl p-3 leading-relaxed focus:border-sky-500 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-[11px] text-[var(--fg-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={profile.enabled}
+                        disabled={saving}
+                        onChange={(e) => {
+                          setProfile({ ...profile, enabled: e.target.checked });
+                          setNotice('Perubahan belum disimpan.');
+                        }}
+                      />
+                      <span>Aktifkan pembacaan dokumen Soul &amp; Memory ini saat agen bekerja.</span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="liquid-glass-btn-primary rounded-full px-4 py-1.5 text-[11.5px] font-semibold"
+                      onClick={() => void persist(profile)}
+                    >
+                      Simpan Profil
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : subTab === 'run' ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {/* Live Telemetry Strip: Provider, Live Cursor, Capture ms, Memory, Popups */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium ${statusMeta.cls}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
+                    <span>{statusMeta.label}</span>
+                  </span>
+                  <span className="liquid-glass-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--fg-secondary)]">
+                    <span>{activeProviderLabel}</span>
+                  </span>
+                  {agentState.cursorPosition ? (
+                    <span
+                      title={agentState.cursorPosition.hoveredElement || 'Posisi kursor Windows live'}
+                      className="liquid-glass-pill inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300 tabular-nums"
+                    >
+                      <Crosshair className="h-3 w-3" />
+                      <span>
+                        ({agentState.cursorPosition.x}, {agentState.cursorPosition.y})
+                      </span>
+                    </span>
+                  ) : null}
+                  {typeof agentState.lastCaptureMs === 'number' ? (
+                    <span className="liquid-glass-pill rounded-full px-2 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300 tabular-nums">
+                      📸 {agentState.lastCaptureMs}ms
+                    </span>
+                  ) : null}
+                  {agentState.activeMemorySummary ? (
+                    <span className="liquid-glass-pill rounded-full px-2.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
+                      🧠 {agentState.activeMemorySummary}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--fg-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={config.requireApproval}
+                      disabled={isRunning}
+                      onChange={() => void handleToggleQuickApproval()}
+                      className="h-3 w-3 rounded accent-sky-500"
+                    />
+                    <span>Izin tiap aksi</span>
+                  </label>
+                  <span className="font-mono text-[10px] text-[var(--fg-muted)]">
+                    Stop: Ctrl+Shift+Esc · Island: Alt+Shift+M
+                  </span>
+                </div>
               </div>
 
+              {/* Active Windows Popup / Notice Alert Banner */}
+              {(agentState.activePopups?.length ?? 0) > 0 ? (
+                <div className="border-b border-amber-500/30 bg-amber-500/12 px-4 py-2">
+                  <div className="flex items-start gap-2">
+                    <BellRing className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                        <span>Popup / Notifikasi Windows Terdeteksi ({agentState.activePopups!.length})</span>
+                      </div>
+                      <div className="mt-0.5 flex flex-col gap-0.5 text-[11px] text-[var(--fg-primary)]">
+                        {agentState.activePopups!.map((pop, i) => (
+                          <div key={i} className="truncate">
+                            <span className="font-semibold">[{pop.kind === 'toast_notification' ? 'Toast' : 'Dialog'}] {pop.title}:</span>{' '}
+                            <span className="text-[var(--fg-secondary)]">
+                              {pop.messageText || 'Popup aktif di layar'} ({pop.buttonCount} tombol terbaca)
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Pending Approval / User Question Banner */}
+              {(agentState.status === 'waiting-approval' || agentState.status === 'waiting-user') ? (
+                <div className="border-b border-amber-500/35 bg-amber-500/15 px-4 py-3">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12px] font-semibold text-[var(--fg-primary)]">
+                        {agentState.status === 'waiting-user'
+                          ? 'Agen meminta klarifikasi / konfirmasi'
+                          : agentState.pendingAction?.action === 'run_command'
+                            ? 'Konfirmasi Perintah PowerShell'
+                            : 'Konfirmasi Aksi Agen'}
+                      </div>
+                      <p className="mt-0.5 max-h-28 overflow-auto whitespace-pre-wrap break-words text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                        {agentState.pendingQuestion || agentState.pendingSummary}
+                      </p>
+                      {agentState.pendingAction?.thought && agentState.status === 'waiting-approval' ? (
+                        <p className="mt-1 text-[11px] italic text-[var(--fg-muted)]">
+                          Alasan: {agentState.pendingAction.thought}
+                        </p>
+                      ) : null}
+
+                      {agentState.status === 'waiting-user' ? (
+                        <input
+                          type="text"
+                          value={userReply}
+                          onChange={(e) => setUserReply(e.target.value)}
+                          placeholder="Tulis jawaban atau arahan tambahan (opsional)..."
+                          className="liquid-glass-pill mt-2 w-full rounded-full px-3.5 py-1.5 text-[12px] text-[var(--fg-primary)] focus:border-sky-500 focus:outline-none"
+                        />
+                      ) : null}
+
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleApproval(true)}
+                          className="liquid-glass-btn-primary inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 text-[11.5px] font-semibold"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Izinkan &amp; Lanjut</span>
+                        </button>
+                        {agentState.status === 'waiting-approval' ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleApproveAndAuto(
+                                agentState.pendingAction?.action === 'run_command' ? 'powershell' : 'turbo'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-500/30 dark:text-amber-200"
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                            <span>
+                              {agentState.pendingAction?.action === 'run_command'
+                                ? 'Izinkan & Auto-Approve PS'
+                                : 'Izinkan & Mode Turbo'}
+                            </span>
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => void handleApproval(false)}
+                          className="liquid-glass-pill inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11.5px] font-medium text-[var(--fg-secondary)] hover:text-red-500"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Tolak &amp; Stop</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Target Window Picker (shown inline when targetMode === 'window') */}
               {targetMode === 'window' ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2 border-b border-[var(--border-hairline)] px-4 py-2">
+                  <span className="shrink-0 text-[11px] font-medium text-[var(--fg-secondary)]">
+                    Jendela Target:
+                  </span>
                   <select
                     aria-label="Pilih jendela aplikasi target"
                     value={targetHwnd}
                     disabled={isRunning}
                     onChange={(e) => setTargetHwnd(e.target.value)}
-                    className="min-w-0 flex-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="liquid-glass-pill min-w-0 flex-1 rounded-full px-3 py-1 text-[11.5px] text-[var(--fg-primary)] focus:outline-none"
                   >
-                    <option value="">
-                      Pilih jendela terbuka ({openWindows.length})...
-                    </option>
+                    <option value="">Pilih jendela terbuka ({openWindows.length})...</option>
                     {openWindows.map((w) => (
                       <option key={w.hwnd} value={w.hwnd}>
                         {w.processName ? `[${w.processName}] ` : ''}
@@ -945,491 +1440,331 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
                     onClick={() => void refreshWindows()}
                     disabled={loadingWindows || isRunning}
                     title="Segarkan daftar jendela Windows"
-                    className="fm-transition flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)]"
+                    className="liquid-glass-pill flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--fg-secondary)]"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${loadingWindows ? 'animate-spin' : ''}`} />
                   </button>
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-0.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleTurbo()}
-                    title="Mode Turbo: jeda kilat + auto-approve PowerShell & konfirmasi rutin (perintah destruktif fatal & CAPTCHA tetap aman)"
-                    className={`fm-transition inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[10.5px] font-semibold ${
-                      config.turboMode
-                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]'
-                    }`}
-                  >
-                    <Zap className="h-3 w-3" />
-                    <span>{config.turboMode ? 'Turbo ON' : 'Mode Turbo'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleAutoPs()}
-                    title="Setujui otomatis perintah PowerShell non-destruktif tanpa dialog izin"
-                    className={`fm-transition inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[10.5px] font-medium ${
-                      config.autoApprovePowerShell || config.turboMode
-                        ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]'
-                    }`}
-                  >
-                    <Terminal className="h-3 w-3" />
-                    <span>Auto PS</span>
-                  </button>
-                  <label className="flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--fg-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={config.requireApproval}
-                      disabled={isRunning}
-                      onChange={() => void handleToggleQuickApproval()}
-                      className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
-                    />
-                    <span>Konfirmasi tiap aksi</span>
-                  </label>
-                </div>
-                <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
-                  Stop: Ctrl+Shift+Esc
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Pending Approval / User Question Banner */}
-          {(agentState.status === 'waiting-approval' || agentState.status === 'waiting-user') ? (
-            <div className="border-b border-[var(--border-hairline)] bg-[var(--warning-bg)] p-3">
-              <div className="flex items-start gap-2">
-                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning)]" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[12px] font-semibold text-[var(--fg-primary)]">
-                    {agentState.status === 'waiting-user'
-                      ? 'Agen meminta klarifikasi / konfirmasi'
-                      : agentState.pendingAction?.action === 'run_command'
-                        ? 'Konfirmasi Perintah PowerShell'
-                        : 'Konfirmasi Aksi Agen'}
-                  </div>
-                  <p className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-words text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
-                    {agentState.pendingQuestion || agentState.pendingSummary}
-                  </p>
-                  {agentState.pendingAction?.thought && agentState.status === 'waiting-approval' ? (
-                    <p className="mt-1 text-[11px] italic text-[var(--fg-muted)]">
-                      Alasan: {agentState.pendingAction.thought}
-                    </p>
-                  ) : null}
-
-                  {agentState.status === 'waiting-user' ? (
-                    <input
-                      type="text"
-                      value={userReply}
-                      onChange={(e) => setUserReply(e.target.value)}
-                      placeholder="Tulis jawaban atau arahan tambahan (opsional)..."
-                      className="mt-2 w-full rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--fg-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  ) : null}
-
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleApproval(true)}
-                      className="fm-transition inline-flex items-center gap-1 rounded-[7px] bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-fg)] hover:opacity-95"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>Izinkan &amp; Lanjut</span>
-                    </button>
-                    {agentState.status === 'waiting-approval' ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleApproveAndAuto(
-                            agentState.pendingAction?.action === 'run_command' ? 'powershell' : 'turbo'
-                          )
-                        }
-                        className="fm-transition inline-flex items-center gap-1 rounded-[7px] border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-                      >
-                        <Zap className="h-3.5 w-3.5" />
-                        <span>
-                          {agentState.pendingAction?.action === 'run_command'
-                            ? 'Izinkan & Auto-Approve PS'
-                            : 'Izinkan & Mode Turbo'}
-                        </span>
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => void handleApproval(false)}
-                      className="fm-transition inline-flex items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--fg-secondary)] hover:text-red-500"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                      <span>Tolak &amp; Stop</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : null}
-
-          {/* Execution Timeline */}
-          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3">
-            {agentState.steps.length === 0 && agentState.status === 'idle' ? (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
-                  <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--fg-primary)]">
-                    <Monitor className="h-4 w-4 text-[var(--accent)]" />
-                    <span>Siap Mengoperasikan Aplikasi Windows</span>
-                  </div>
-                  <p className="mt-1.5 text-[11.5px] leading-[1.55] text-[var(--fg-secondary)]">
-                    Agen melihat tangkapan layar dan elemen tombol Windows secara langsung, lalu
-                    menggerakkan kursor, klik, drag, ketik teks, hingga membuka aplikasi{' '}
-                    <code className="font-mono text-[11px]">.exe</code> lain sesuai prompt Anda.
-                  </p>
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.04em] text-[var(--fg-muted)]">
-                      Tugas Harian &amp; Mode Ahli (1-Klik)
-                    </span>
-                    <div className="flex items-center gap-1">
-                      {(
-                        [
-                          { id: 'daily', label: 'Harian' },
-                          { id: 'coding', label: 'Coding' },
-                          { id: 'design', label: 'Desain' },
-                          { id: 'multimedia', label: 'Video' },
-                        ] as const
-                      ).map((cat) => (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          onClick={() => setRecipeCategory(cat.id)}
-                          className={`rounded-[6px] px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                            recipeCategory === cat.id
-                              ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
-                              : 'bg-[var(--bg-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                          }`}
-                        >
-                          {cat.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  {dailyRecipes.filter((r) => r.category === recipeCategory).length > 0
-                    ? dailyRecipes
-                        .filter((r) => r.category === recipeCategory)
-                        .map((recipe) => (
-                          <button
-                            key={recipe.id}
-                            type="button"
-                            onClick={() => {
-                              setPrompt(recipe.prompt);
-                              setTargetMode(recipe.recommendedTarget);
-                            }}
-                            className="fm-transition flex flex-col gap-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-left hover:border-[var(--accent)]"
-                          >
-                            <span className="text-[11.5px] font-semibold text-[var(--fg-primary)]">
-                              {recipe.label}
-                            </span>
-                            <span className="text-[10.5px] leading-[1.4] text-[var(--fg-muted)]">
-                              {recipe.description}
-                            </span>
-                          </button>
-                        ))
-                    : [...favorites, ...QUICK_PROMPTS].slice(0, 3).map((sample) => (
-                        <button
-                          key={sample}
-                          type="button"
-                          onClick={() => setPrompt(sample)}
-                          className="fm-transition rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-left text-[11.5px] leading-[1.45] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]"
-                        >
-                          {sample}
-                        </button>
-                      ))}
-                </div>
-              </div>
-            ) : (
-              <>
-                {agentState.prompt ? (
-                  <div className="flex flex-col gap-1.5 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
-                          Perintah Aktif · {agentState.currentTargetLabel}
+              {/* Spacious 2-Column Horizontal Body */}
+              <div className="fm-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
+                {agentState.steps.length === 0 && agentState.status === 'idle' ? (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-12">
+                    <div className="flex flex-col gap-3 md:col-span-5">
+                      {!isElectron ? (
+                        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/12 px-3.5 py-2.5 text-[11.5px] leading-[1.5] text-amber-800 dark:text-amber-200">
+                          Pratinjau UI Web aktif. Kontrol kursor Windows, baca popup OS, dan pembukaan aplikasi{' '}
+                          <code className="font-mono">.exe</code> berjalan pada versi desktop Electron Windows.
                         </div>
-                        <p className="mt-0.5 text-[12px] leading-[1.45] text-[var(--fg-primary)]">
-                          {agentState.prompt}
+                      ) : null}
+
+                      <div className="liquid-glass-card rounded-2xl p-3.5">
+                        <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--fg-primary)]">
+                          <Monitor className="h-4 w-4 text-sky-500" />
+                          <span>Liquid Glass Super-Agent</span>
+                        </div>
+                        <p className="mt-1.5 text-[11.5px] leading-[1.55] text-[var(--fg-secondary)]">
+                          Mengambang rapi di bawah webcam, auto-hide ke ikon saat tidak dipakai, redup 15% saat
+                          bekerja di latar belakang, membaca popup/notifikasi Windows, lokasi kursor live, dan
+                          memori Anda tanpa looping.
                         </p>
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          <span className="liquid-glass-pill rounded-full px-2.5 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
+                            ⚡ Capture JPEG Instan
+                          </span>
+                          <span className="liquid-glass-pill rounded-full px-2.5 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
+                            🔔 Baca Popup &amp; Toast
+                          </span>
+                          <span className="liquid-glass-pill rounded-full px-2.5 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
+                            🛡️ Anti-Loop A↔B
+                          </span>
+                        </div>
                       </div>
-                      {!isRunning ? (
+
+                      <div className="liquid-glass-card flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5">
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                            Otak AI &amp; Memori
+                          </div>
+                          <div className="truncate font-mono text-[11px] font-medium text-[var(--fg-primary)]">
+                            {activeProviderLabel}
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => void handleClearLog()}
-                          title="Bersihkan riwayat langkah"
-                          className="fm-transition flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+                          onClick={() => selectDrawerTab('config')}
+                          className="liquid-glass-pill inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-[11px] font-medium text-[var(--fg-primary)]"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Settings2 className="h-3 w-3" />
+                          <span>{activeProviderReady ? 'Pengaturan' : 'Isi API Key'}</span>
                         </button>
-                      ) : null}
-                    </div>
-                    {agentState.currentSubgoal ? (
-                      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px]">
-                        <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-medium text-[var(--accent)]">
-                          <Sparkles className="h-2.5 w-2.5" />
-                          <span>{agentState.currentSubgoal}</span>
-                        </span>
-                        {(agentState.activeMemoryHintsCount ?? 0) > 0 ? (
-                          <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                            Memori: {agentState.activeMemoryHintsCount}
-                          </span>
-                        ) : null}
-                        {agentState.activeArchetype ? (
-                          <span className="rounded bg-purple-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-purple-600 dark:text-purple-400">
-                            Mode: {agentState.activeArchetype}
-                          </span>
-                        ) : null}
-                        {agentState.cognitiveMode ? (
-                          <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
-                            {agentState.cognitiveMode === 'system2_deep' ? 'System-2 Deep' : 'System-1 Fast'}
-                            {agentState.compiledShardsCount ? ` · ${agentState.compiledShardsCount} shards` : ''}
-                          </span>
-                        ) : null}
-                        {(agentState.reflexHits ?? 0) > 0 || typeof agentState.avgStepMs === 'number' ? (
-                          <span className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
-                            {(agentState.reflexHits ?? 0) > 0 ? `⚡ Reflex ${agentState.reflexHits}x` : ''}
-                            {(agentState.reflexHits ?? 0) > 0 && typeof agentState.avgStepMs === 'number' ? ' · ' : ''}
-                            {typeof agentState.avgStepMs === 'number' ? `${agentState.avgStepMs}ms/step` : ''}
-                          </span>
-                        ) : null}
-                        {(agentState.selfHealsCount ?? 0) > 0 ? (
-                          <span
-                            title={agentState.lastSelfHealNote || 'Pemulihan mandiri aktif'}
-                            className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300"
-                          >
-                            🩹 Self-Heal {agentState.selfHealsCount}x
-                          </span>
-                        ) : null}
-                        {agentState.ttcTelemetry ? (
-                          <span className="rounded bg-purple-500/10 px-1.5 py-0.5 font-mono text-[10px] text-purple-700 dark:text-purple-300">
-                            🧠 {agentState.ttcTelemetry}
-                          </span>
-                        ) : null}
-                        {(agentState.activeSkills?.length ?? 0) > 0 ? (
-                          <span className="rounded bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] text-blue-600 dark:text-blue-400">
-                            Skill: {agentState.activeSkills!.slice(0, 2).join(', ')}
-                          </span>
-                        ) : null}
-                        {(agentState.loopGuardWarnings ?? 0) > 0 ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
-                            <ShieldCheck className="h-2.5 w-2.5" />
-                            Loop Guard: {agentState.loopGuardWarnings}x
-                          </span>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {(agentState.multiAgentDag?.length ?? 0) > 0 ? (
-                      <div className="mt-1 flex flex-col gap-0.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px] text-[var(--fg-secondary)]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold uppercase tracking-[0.04em] text-[9.5px] text-[var(--fg-muted)]">
-                            Multi-Agent Planner DAG
-                          </span>
-                          {typeof agentState.verifierScore === 'number' ? (
-                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
-                              Verifier: {agentState.verifierScore}%
-                            </span>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5 md:col-span-7">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                          Tugas Harian &amp; Mode Ahli (1-Klik)
+                        </span>
+                        <div className="liquid-glass-pill flex items-center gap-0.5 rounded-full p-0.5">
+                          {(
+                            [
+                              { id: 'daily', label: 'Harian' },
+                              { id: 'coding', label: 'Coding' },
+                              { id: 'design', label: 'Desain' },
+                              { id: 'multimedia', label: 'Video' },
+                            ] as const
+                          ).map((cat) => (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => setRecipeCategory(cat.id)}
+                              className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-medium transition-all ${
+                                recipeCategory === cat.id
+                                  ? 'liquid-glass-btn-primary'
+                                  : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                              }`}
+                            >
+                              {cat.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {dailyRecipes.filter((r) => r.category === recipeCategory).length > 0
+                          ? dailyRecipes
+                              .filter((r) => r.category === recipeCategory)
+                              .map((recipe) => (
+                                <button
+                                  key={recipe.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setPrompt(recipe.prompt);
+                                    setTargetMode(recipe.recommendedTarget);
+                                  }}
+                                  className="liquid-glass-card flex flex-col gap-0.5 rounded-2xl px-3.5 py-2.5 text-left transition-all hover:border-sky-400/60"
+                                >
+                                  <span className="text-[11.5px] font-semibold text-[var(--fg-primary)]">
+                                    {recipe.label}
+                                  </span>
+                                  <span className="line-clamp-2 text-[10.5px] leading-[1.4] text-[var(--fg-muted)]">
+                                    {recipe.description}
+                                  </span>
+                                </button>
+                              ))
+                          : [...favorites, ...QUICK_PROMPTS].slice(0, 4).map((sample) => (
+                              <button
+                                key={sample}
+                                type="button"
+                                onClick={() => setPrompt(sample)}
+                                className="liquid-glass-card rounded-2xl px-3.5 py-2.5 text-left text-[11.5px] leading-[1.45] text-[var(--fg-secondary)] transition-all hover:border-sky-400/60 hover:text-[var(--fg-primary)]"
+                              >
+                                {sample}
+                              </button>
+                            ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-12">
+                    {/* Left Column: Active Mission + Multi-Agent Planner DAG + Telemetry */}
+                    <div className="flex flex-col gap-2.5 md:col-span-5">
+                      {agentState.prompt ? (
+                        <div className="liquid-glass-card flex flex-col gap-2 rounded-2xl p-3.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                                Perintah Aktif · {agentState.currentTargetLabel}
+                              </div>
+                              <p className="mt-0.5 text-[12px] font-medium leading-[1.45] text-[var(--fg-primary)]">
+                                {agentState.prompt}
+                              </p>
+                            </div>
+                            {!isRunning ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleClearLog()}
+                                title="Bersihkan riwayat langkah"
+                                className="liquid-glass-pill flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:text-red-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ) : null}
+                          </div>
+
+                          {agentState.currentSubgoal ? (
+                            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)] pt-2 text-[10px]">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-300">
+                                <Sparkles className="h-2.5 w-2.5" />
+                                <span>{agentState.currentSubgoal}</span>
+                              </span>
+                              {(agentState.activeMemoryHintsCount ?? 0) > 0 ? (
+                                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-700 dark:text-emerald-300">
+                                  Memori: {agentState.activeMemoryHintsCount}
+                                </span>
+                              ) : null}
+                              {agentState.cognitiveMode ? (
+                                <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 font-mono text-indigo-700 dark:text-indigo-300">
+                                  {agentState.cognitiveMode === 'system2_deep' ? 'System-2' : 'System-1'}
+                                </span>
+                              ) : null}
+                              {agentState.ttcTelemetry ? (
+                                <span className="rounded-full bg-purple-500/15 px-2 py-0.5 font-mono text-purple-700 dark:text-purple-300">
+                                  🧠 {agentState.ttcTelemetry}
+                                </span>
+                              ) : null}
+                              {(agentState.loopGuardWarnings ?? 0) > 0 ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/18 px-2 py-0.5 font-mono text-amber-700 dark:text-amber-300">
+                                  <ShieldCheck className="h-2.5 w-2.5" />
+                                  Guard: {agentState.loopGuardWarnings}x
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {(agentState.multiAgentDag?.length ?? 0) > 0 ? (
+                            <div className="flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-2 text-[10.5px] text-[var(--fg-secondary)]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[9.5px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                                  Multi-Agent Planner DAG
+                                </span>
+                                {typeof agentState.verifierScore === 'number' ? (
+                                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                    Verifier {agentState.verifierScore}%
+                                  </span>
+                                ) : null}
+                              </div>
+                              {agentState.multiAgentDag!.map((node, idx) => (
+                                <div
+                                  key={node.id}
+                                  className="flex items-center gap-1.5 truncate font-mono text-[10px]"
+                                >
+                                  <span>
+                                    {node.status === 'verified'
+                                      ? '✓'
+                                      : node.status === 'active'
+                                        ? '▶'
+                                        : node.status === 'failed'
+                                          ? '✗'
+                                          : '○'}
+                                  </span>
+                                  <span className="truncate">
+                                    {idx + 1}. {node.title}
+                                  </span>
+                                </div>
+                              ))}
+                              {agentState.criticVerdict ? (
+                                <div className="mt-0.5 truncate text-[10px] italic text-[var(--fg-muted)]">
+                                  Critic: {agentState.criticVerdict}
+                                </div>
+                              ) : null}
+                            </div>
                           ) : null}
                         </div>
-                        {agentState.multiAgentDag!.map((node, idx) => (
-                          <div key={node.id} className="flex items-center gap-1.5 truncate font-mono text-[10px]">
-                            <span>
-                              {node.status === 'verified'
-                                ? '✓'
-                                : node.status === 'active'
-                                  ? '▶'
-                                  : node.status === 'failed'
-                                    ? '✗'
-                                    : '○'}
-                            </span>
-                            <span className="truncate">
-                              {idx + 1}. {node.title}
-                            </span>
-                          </div>
-                        ))}
-                        {agentState.criticVerdict ? (
-                          <div className="mt-0.5 truncate text-[10px] italic text-[var(--fg-muted)]">
-                            Critic: {agentState.criticVerdict}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : (agentState.taskPlan?.length ?? 0) > 0 ? (
-                      <div className="mt-1 flex flex-col gap-0.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10.5px] text-[var(--fg-secondary)]">
-                        <span className="font-semibold uppercase tracking-[0.04em] text-[9.5px] text-[var(--fg-muted)]">
-                          Rencana Tugas (Goal DAG)
-                        </span>
-                        {agentState.taskPlan!.map((planStep, idx) => (
-                          <div key={idx} className="truncate font-mono text-[10px]">
-                            {idx + 1}. {planStep}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
+                      ) : null}
 
-                {agentState.steps.map((step) => (
-                  <div
-                    key={step.id}
-                    className="rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[10.5px] font-semibold text-[var(--accent)]">
-                        Langkah #{step.step} · {step.summary}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {step.loopGuarded ? (
-                          <span
-                            title="Loop Guard mencegah repeat klik dan mengalihkan strategi"
-                            className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-amber-700 dark:text-amber-300"
-                          >
-                            Pivot
-                          </span>
-                        ) : null}
-                        {step.stateChanged === true ? (
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-700 dark:text-emerald-300">
-                            ✓ Δ{step.visualDiffPct ?? 0}%
-                          </span>
-                        ) : step.stateChanged === false ? (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-amber-700 dark:text-amber-300">
-                            ⚠ Tetap
-                          </span>
-                        ) : null}
-                        <span className="text-[10px] text-[var(--fg-muted)]">
-                          {step.status === 'executed' || step.status === 'done' ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                          ) : step.status === 'error' || step.status === 'rejected' ? (
-                            <AlertCircle className="h-3.5 w-3.5 text-red-500" />
-                          ) : (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                          )}
-                        </span>
-                      </div>
+                      {agentState.finalMessage ? (
+                        <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/12 p-3 text-[12px] leading-[1.5] text-[var(--fg-primary)]">
+                          <strong className="block text-[10.5px] font-semibold uppercase tracking-[0.04em] text-emerald-700 dark:text-emerald-300">
+                            Ringkasan Agen
+                          </strong>
+                          <span className="mt-0.5 block">{agentState.finalMessage}</span>
+                        </div>
+                      ) : null}
+
+                      {agentState.error ? (
+                        <div className="rounded-2xl border border-red-500/35 bg-red-500/12 p-3 text-[12px] leading-[1.5] text-red-600 dark:text-red-300">
+                          <strong className="block text-[10.5px] font-semibold uppercase tracking-[0.04em]">
+                            Terjadi Kesalahan
+                          </strong>
+                          <span className="mt-0.5 block">{agentState.error}</span>
+                        </div>
+                      ) : null}
                     </div>
-                    {compact && step.status === 'executed' ? (
-                      <details className="mt-1 text-[11.5px]">
-                        <summary className="cursor-pointer">Detail langkah</summary>
-                        <p className="mt-1 text-[var(--fg-secondary)]">{step.thought}</p>
-                        {step.reflection ? (
-                          <p className="mt-1 border-l-2 border-[var(--accent)]/40 pl-2 text-[10.5px] italic text-[var(--fg-muted)]">
-                            Refleksi: {step.reflection}
-                          </p>
-                        ) : null}
-                      </details>
-                    ) : (
-                      <>
-                        <p className="mt-1 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
-                          {step.thought}
-                        </p>
-                        {step.reflection ? (
-                          <p className="mt-1 border-l-2 border-[var(--accent)]/40 pl-2 text-[10.5px] italic leading-[1.4] text-[var(--fg-muted)]">
-                            Refleksi: {step.reflection}
-                          </p>
-                        ) : null}
-                      </>
-                    )}
-                    {step.resultNote ? (
-                      <div className="mt-1 font-mono text-[10.5px] text-[var(--fg-muted)]">
-                        → {step.resultNote}
-                      </div>
-                    ) : null}
-                    {step.thumbnailDataUrl && !(compact && step.status === 'executed') ? (
-                      <img
-                        src={step.thumbnailDataUrl}
-                        alt={`Tangkapan layar langkah ${step.step}`}
-                        className="mt-2 max-h-[120px] w-full rounded-[6px] border border-[var(--border-hairline)] object-contain bg-black/80"
-                      />
-                    ) : null}
+
+                    {/* Right Column: Live Execution Timeline */}
+                    <div className="flex flex-col gap-2 md:col-span-7">
+                      {agentState.steps.map((step) => (
+                        <div key={step.id} className="liquid-glass-card rounded-2xl p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10.5px] font-semibold text-sky-600 dark:text-sky-300">
+                              #{step.step} · {step.summary}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {step.loopGuarded ? (
+                                <span
+                                  title="Loop Guard mencegah repeat klik dan mengalihkan strategi"
+                                  className="rounded-full bg-amber-500/18 px-2 py-0.5 font-mono text-[9.5px] font-medium text-amber-700 dark:text-amber-300"
+                                >
+                                  Pivot
+                                </span>
+                              ) : null}
+                              {step.stateChanged === true ? (
+                                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[9.5px] text-emerald-700 dark:text-emerald-300">
+                                  ✓ Δ{step.visualDiffPct ?? 0}%
+                                </span>
+                              ) : step.stateChanged === false ? (
+                                <span className="rounded-full bg-amber-500/18 px-2 py-0.5 font-mono text-[9.5px] text-amber-700 dark:text-amber-300">
+                                  ⚠ Tetap
+                                </span>
+                              ) : null}
+                              <span>
+                                {step.status === 'executed' || step.status === 'done' ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                                ) : step.status === 'error' || step.status === 'rejected' ? (
+                                  <AlertCircle className="h-3.5 w-3.5 text-red-500" />
+                                ) : (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                                )}
+                              </span>
+                            </div>
+                          </div>
+                          {compact && step.status === 'executed' ? (
+                            <details className="mt-1 text-[11.5px]">
+                              <summary className="cursor-pointer">Detail langkah</summary>
+                              <p className="mt-1 text-[var(--fg-secondary)]">{step.thought}</p>
+                            </details>
+                          ) : (
+                            <>
+                              <p className="mt-1 text-[11.5px] leading-[1.45] text-[var(--fg-secondary)]">
+                                {step.thought}
+                              </p>
+                              {step.reflection ? (
+                                <p className="mt-1 border-l-2 border-sky-400/50 pl-2 text-[10.5px] italic leading-[1.4] text-[var(--fg-muted)]">
+                                  Refleksi: {step.reflection}
+                                </p>
+                              ) : null}
+                            </>
+                          )}
+                          {step.resultNote ? (
+                            <div className="mt-1 font-mono text-[10px] text-[var(--fg-muted)]">
+                              → {step.resultNote}
+                            </div>
+                          ) : null}
+                          {step.thumbnailDataUrl && !(compact && step.status === 'executed') ? (
+                            <img
+                              src={step.thumbnailDataUrl}
+                              alt={`Tangkapan layar langkah ${step.step}`}
+                              className="mt-2 max-h-[110px] w-full rounded-xl border border-[var(--border-hairline)] bg-black/80 object-contain"
+                            />
+                          ) : null}
+                        </div>
+                      ))}
+
+                      {agentState.status === 'running' ? (
+                        <div className="liquid-glass-card flex items-center gap-2 rounded-2xl px-3.5 py-2.5 text-[11.5px] text-[var(--fg-secondary)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                          <span>Mengamati layar, popup Windows &amp; menentukan aksi berikutnya...</span>
+                        </div>
+                      ) : null}
+                      <div ref={timelineEndRef} />
+                    </div>
                   </div>
-                ))}
-
-                {agentState.status === 'running' ? (
-                  <div className="flex items-center gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px] text-[var(--fg-secondary)]">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                    <span>Mengamati layar &amp; menentukan aksi kursor berikutnya...</span>
-                  </div>
-                ) : null}
-
-                {agentState.finalMessage ? (
-                  <div className="rounded-[9px] border border-emerald-500/30 bg-emerald-500/10 p-3 text-[12px] leading-[1.5] text-[var(--fg-primary)]">
-                    <strong className="block text-[11px] font-semibold uppercase tracking-[0.04em] text-emerald-600 dark:text-emerald-400">
-                      Ringkasan Agen
-                    </strong>
-                    <span className="mt-0.5 block">{agentState.finalMessage}</span>
-                  </div>
-                ) : null}
-
-                {agentState.error ? (
-                  <div className="rounded-[9px] border border-red-500/35 bg-red-500/10 p-3 text-[12px] leading-[1.5] text-red-600 dark:text-red-400">
-                    <strong className="block text-[11px] font-semibold uppercase tracking-[0.04em]">
-                      Terjadi Kesalahan
-                    </strong>
-                    <span className="mt-0.5 block">{agentState.error}</span>
-                  </div>
-                ) : null}
-
-                <div ref={timelineEndRef} />
-              </>
-            )}
-          </div>
-
-          {/* Prompt Composer Footer */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleStart();
-            }}
-            className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
-          >
-            <textarea
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              disabled={isRunning}
-              rows={3}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                  e.preventDefault();
-                  void handleStart();
-                }
-              }}
-              placeholder="Tulis perintah... Misal: Buka Word lalu tulis surat permohonan izin, atau Buka CapCut lalu klik Proyek Baru."
-              className="w-full resize-none rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[12px] leading-[1.5] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
-            />
-            <div className="mt-2 flex items-center justify-between gap-2">
-              <span className="text-[10.5px] text-[var(--fg-muted)]">
-                Ctrl+Enter untuk mulai
-              </span>
-              {isRunning ? (
-                <button
-                  type="button"
-                  onClick={() => void handleStop()}
-                  className="fm-transition inline-flex items-center gap-1.5 rounded-[7px] bg-red-600 px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-red-700"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                  <span>Stop Darurat</span>
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  className="fm-transition inline-flex items-center gap-1.5 rounded-[7px] bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] hover:opacity-95"
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  <span>Jalankan Agen</span>
-                </button>
-              )}
+                )}
+              </div>
             </div>
-          </form>
-        </div>
-      ) : subTab === 'evolution' ? (
+          ) : subTab === 'evolution' ? (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3 text-[11.5px]">
           {/* Evolution Dashboard */}
           <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
@@ -1907,27 +2242,42 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
         </div>
       ) : subTab === 'memory' ? (
         /* 6-Tier Adaptive Memory Tab */
-        <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3.5">
-          {isElectron ? (
-            <div className="grid grid-cols-2 gap-1 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
-              <button
-                type="button"
-                onClick={() => setMemoryView('adaptive')}
-                className="rounded-[6px] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--fg-primary)] shadow-sm"
-              >
-                6-Tier MEMORY.md
-              </button>
-              <button
-                type="button"
-                onClick={() => setMemoryView('profile')}
-                className="rounded-[6px] px-2 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-              >
-                Profil Lokal Muse
-              </button>
-            </div>
-          ) : null}
+        <div className="fm-scrollbar flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {isElectron ? (
+              <div className="liquid-glass-pill grid w-64 grid-cols-2 gap-1 rounded-full p-1">
+                <button
+                  type="button"
+                  onClick={() => setMemoryView('adaptive')}
+                  className="liquid-glass-pill-active rounded-full px-2.5 py-1 text-[11px] font-semibold text-[var(--fg-primary)]"
+                >
+                  6-Tier MEMORY.md
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemoryView('profile')}
+                  className="rounded-full px-2.5 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                >
+                  Profil Lokal Muse
+                </button>
+              </div>
+            ) : (
+              <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg-muted)]">
+                Memori Adaptif 6-Tier
+              </span>
+            )}
+            <label className="liquid-glass-pill flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-[11px] font-medium text-[var(--fg-primary)]">
+              <input
+                type="checkbox"
+                checked={shareProfileWithCloud}
+                onChange={(e) => void handleToggleShareProfileWithCloud(e.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              <span>Baca Profil Lokal (Soul/Memory) di Gemini/OpenAI</span>
+            </label>
+          </div>
           {/* Runtime Parameters extracted from MEMORY.md */}
-          <section className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
+          <section className="liquid-glass-card rounded-2xl p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Brain className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -2601,6 +2951,19 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
             <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
               <input
                 type="checkbox"
+                checked={shareProfileWithCloud}
+                onChange={(e) => setShareProfileWithCloud(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-sky-500"
+              />
+              <span>
+                Izinkan Gemini / ChatGPT membaca Profil Lokal Muse (Soul &amp; Memory) selain doktrin{' '}
+                <code className="font-mono text-[10.5px]">MEMORY.md</code>
+              </span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
+              <input
+                type="checkbox"
                 checked={requireApproval}
                 onChange={(e) => {
                   const checked = e.target.checked;
@@ -2613,11 +2976,11 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
             </label>
 
             {floating ? (
-              <p className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-[1.45] text-[var(--fg-secondary)]">
-                Mode melayang aktif: jendela selalu di atas, otomatis redup ke{' '}
-                <strong className="font-semibold text-[var(--fg-primary)]">opacity 15%</strong>{' '}
-                saat agen berjalan di latar belakang, kembali jelas saat mouse diarahkan ke panel,
-                dan kursor Windows bergerak halus &amp; terlihat.
+              <p className="liquid-glass-card rounded-2xl px-3 py-2 text-[11px] leading-[1.45] text-[var(--fg-secondary)]">
+                Mode Liquid Glass Dynamic Island aktif: melayang horizontal di bawah webcam, auto-hide
+                menjadi ikon saat idle, otomatis redup ke{' '}
+                <strong className="font-semibold text-[var(--fg-primary)]">opacity 15%</strong> saat
+                agen bekerja di latar belakang, dan kursor Windows bergerak cepat &amp; terlihat.
               </p>
             ) : (
               <label className="flex cursor-pointer items-start gap-2 text-[11.5px] text-[var(--fg-secondary)]">
@@ -2634,7 +2997,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
 
           {testFeedback ? (
             <div
-              className={`rounded-[8px] border p-2.5 text-[11.5px] leading-[1.45] ${
+              className={`rounded-2xl border p-2.5 text-[11.5px] leading-[1.45] ${
                 testFeedback.ok
                   ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                   : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-400'
@@ -2649,7 +3012,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               type="button"
               disabled={savingConfig}
               onClick={() => void handleSaveConfig()}
-              className="fm-transition flex flex-1 items-center justify-center gap-1.5 rounded-[8px] bg-[var(--accent)] px-3 py-2 text-[12px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-50"
+              className="liquid-glass-btn-primary flex flex-1 items-center justify-center gap-1.5 rounded-full px-4 py-2 text-[12px] font-semibold disabled:opacity-50"
             >
               {savingConfig ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
               <span>Simpan Pengaturan</span>
@@ -2658,7 +3021,7 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
               type="button"
               disabled={testingConn}
               onClick={() => void handleTestConnection()}
-              className="fm-transition inline-flex items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-[12px] font-medium text-[var(--fg-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+              className="liquid-glass-pill inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-[12px] font-medium text-[var(--fg-primary)] disabled:opacity-50"
             >
               {testingConn ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               <span>Uji Koneksi</span>
@@ -2671,6 +3034,8 @@ export function CursorAgentPanel({ floating = false }: CursorAgentPanelProps = {
           </p>
         </div>
       )}
+        </div>
+      ) : null}
     </aside>
   );
 }

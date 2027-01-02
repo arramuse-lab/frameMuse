@@ -2,6 +2,7 @@ import type {
   CursorAgentAction,
   CursorAgentStepLog,
   DailyTaskBlueprint,
+  DesktopPopupNotice,
 } from './types';
 
 export type DagNodeStatus = 'pending' | 'active' | 'verified' | 'failed' | 'skipped';
@@ -94,10 +95,21 @@ export function createMultiAgentPlan(
   };
 }
 
+function quickActionKey(action: CursorAgentAction): string {
+  if (action.element_id) return `${action.action}:el:${action.element_id.toLowerCase()}`;
+  if (action.action === 'press_key') {
+    return `key:${action.ctrl ? 'C' : ''}${action.alt ? 'A' : ''}${action.shift ? 'S' : ''}:${(action.key ?? '').toLowerCase()}`;
+  }
+  if (typeof action.x === 'number' && typeof action.y === 'number') {
+    return `${action.action}:${Math.round(action.x / 35)}:${Math.round(action.y / 35)}`;
+  }
+  return `${action.action}:${(action.app_target ?? action.command ?? action.text ?? '').slice(0, 32).toLowerCase()}`;
+}
+
 /**
  * Critic Agent (Pre-Flight Audit): Independently reviews the Executor's proposed action
  * BEFORE it touches the OS to prevent premature `done`, risky actions, low-confidence loops,
- * or inefficient visual clicking when deterministic tools exist.
+ * ping-pong oscillation, ignored blocking Windows modal popups, or inefficient visual clicking.
  */
 export function critiqueProposedAction(params: {
   action: CursorAgentAction;
@@ -105,8 +117,9 @@ export function critiqueProposedAction(params: {
   step: number;
   noChangeStreak: number;
   recentSteps: CursorAgentStepLog[];
+  activePopups?: DesktopPopupNotice[];
 }): CriticPreFlightVerdict {
-  const { action, session, step, noChangeStreak, recentSteps } = params;
+  const { action, session, step, noChangeStreak, recentSteps, activePopups } = params;
   const activeNode = session.nodes[session.activeNodeIndex];
 
   // 1. Prevent premature `done` on step 1 for multi-step plans unless a shell/inspection output already answered it
@@ -125,34 +138,80 @@ export function critiqueProposedAction(params: {
     }
   }
 
-  // 2. Catch repeated identical raw coordinate clicks when screen did not change
+  // 2. Popup-First Audit: catch clicking behind an active Windows modal dialog!
+  const modalPopups = (activePopups ?? []).filter(
+    (p) => p.kind === 'modal_dialog' && p.buttons.length > 0
+  );
+  if (
+    modalPopups.length > 0 &&
+    (action.action === 'click' || action.action === 'double_click') &&
+    (!action.element_id || !action.element_id.startsWith('popup-'))
+  ) {
+    const topModal = modalPopups[0];
+    const buttonsList = topModal.buttons
+      .slice(0, 4)
+      .map((b) => `[${b.id}] "${b.name}"`)
+      .join(', ');
+    if (noChangeStreak >= 1 || (action.element_id && action.element_id.startsWith('uia-'))) {
+      return {
+        approved: false,
+        severity: 'block',
+        reason: `Critic mendeteksi Popup Modal Windows "${topModal.title}" sedang aktif memblokir jendela utama.`,
+        suggestedCorrection: `Tangani popup terlebih dahulu menggunakan element_id ${buttonsList} atau tombol Enter/Escape (atau ask_user jika butuh keputusan pengguna).`,
+      };
+    }
+  }
+
+  // 3. Catch repeated identical/nearby raw coordinate clicks across last 2 failed steps
   if (
     noChangeStreak >= 1 &&
     (action.action === 'click' || action.action === 'double_click') &&
     !action.element_id &&
     recentSteps.length > 0
   ) {
-    const prev = recentSteps[recentSteps.length - 1];
-    if (
-      prev.stateChanged === false &&
-      prev.action.action === action.action &&
-      typeof prev.action.x === 'number' &&
-      typeof action.x === 'number' &&
-      Math.abs(prev.action.x - action.x) <= 25 &&
-      Math.abs((prev.action.y ?? 0) - (action.y ?? 0)) <= 25
-    ) {
+    const recentFailed = recentSteps.slice(-2).filter((s) => s.stateChanged === false);
+    const matched = recentFailed.find(
+      (prev) =>
+        prev.action.action === action.action &&
+        typeof prev.action.x === 'number' &&
+        typeof action.x === 'number' &&
+        Math.hypot(prev.action.x - action.x, (prev.action.y ?? 0) - (action.y ?? 0)) <= 38
+    );
+    if (matched) {
       return {
         approved: false,
         severity: 'block',
         reason:
           'Critic memblokir pengulangan klik koordinat visual yang sama setelah layar tidak berubah.',
         suggestedCorrection:
-          'Gunakan Set-of-Mark `element_id`, `dom_action`, shortcut keyboard (`press_key`), atau `run_command`.',
+          'Gunakan Set-of-Mark `element_id` / `popup-*`, `dom_action`, shortcut keyboard (`press_key`), atau `run_command`.',
       };
     }
   }
 
-  // 3. Warn when confidence is very low without a fallback plan
+  // 4. Catch A -> B -> A -> B oscillation early
+  if (
+    recentSteps.length >= 3 &&
+    action.action !== 'scroll' &&
+    action.action !== 'done' &&
+    action.action !== 'ask_user'
+  ) {
+    const kNow = quickActionKey(action);
+    const k1 = quickActionKey(recentSteps[recentSteps.length - 1].action);
+    const k2 = quickActionKey(recentSteps[recentSteps.length - 2].action);
+    const k3 = quickActionKey(recentSteps[recentSteps.length - 3].action);
+    if (k1 === k3 && k1 !== k2 && kNow === k2) {
+      return {
+        approved: false,
+        severity: 'block',
+        reason: 'Critic memblokir pola osilasi bolak-balik (A ↔ B) yang tidak menghasilkan kemajuan.',
+        suggestedCorrection:
+          'Ganti pendekatan secara total (mis. shortcut keyboard berbeda, tangani popup aktif, run_command, atau ask_user).',
+      };
+    }
+  }
+
+  // 5. Warn when confidence is very low without a fallback plan
   if (typeof action.confidence_score === 'number' && action.confidence_score < 35 && !action.fallback_plan) {
     return {
       approved: true,

@@ -18,6 +18,8 @@ import type {
   ExtensionTabGroupEvent,
   FrameMuseBridge,
   InstalledExtensionInfo,
+  IslandMode,
+  IslandStateSnapshot,
   OpenUrlInTabEvent,
   WindowBounds,
   WindowControlAction,
@@ -159,6 +161,9 @@ const bridge: FrameMuseBridge = {
     ipcRenderer.invoke('fm:agent-automation-toggle', payload),
   deleteAutomationRule: (id: string) => ipcRenderer.invoke('fm:agent-automation-delete', id),
   scanProactiveInitiatives: () => ipcRenderer.invoke('fm:agent-initiatives-scan'),
+  setIslandMode: (payload: { mode?: IslandMode; autoHide?: boolean; pinned?: boolean }) =>
+    ipcRenderer.invoke('fm:island-set-mode', payload),
+  getIslandState: () => ipcRenderer.invoke('fm:island-get-state'),
 
   // Event Subscriptions
   onDownloadUpdated: (listener: (event: ElectronDownloadEvent) => void) =>
@@ -183,6 +188,8 @@ const bridge: FrameMuseBridge = {
     subscribe<DesktopAppSessionInfo>('fm:desktop-session-updated', listener),
   onCursorAgentState: (listener: (state: CursorAgentStateSnapshot) => void) =>
     subscribe<CursorAgentStateSnapshot>('fm:agent-state', listener),
+  onIslandState: (listener: (state: IslandStateSnapshot) => void) =>
+    subscribe<IslandStateSnapshot>('fm:island-state', listener),
 };
 
 contextBridge.exposeInMainWorld('frameMuse', bridge);

@@ -12,12 +12,12 @@ export function ToastContainer() {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2"
+      className="pointer-events-none fixed bottom-3 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2"
     >
       {toasts.map((toast) => (
         <div
           key={toast.id}
-          className="fm-enter pointer-events-auto flex max-w-[340px] items-center justify-between gap-3 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[13px] text-[var(--fg-primary)] shadow-[var(--shadow-md)]"
+          className="liquid-glass-capsule fm-enter pointer-events-auto flex max-w-[440px] items-center justify-between gap-3 rounded-full px-4 py-2 text-[12px] font-medium text-[var(--fg-primary)]"
         >
           <span
             className="h-2 w-2 shrink-0 rounded-full"
@@ -33,14 +33,14 @@ export function ToastContainer() {
             }}
             aria-hidden="true"
           />
-          <span className="min-w-0 flex-1">{toast.message}</span>
+          <span className="min-w-0 flex-1 truncate">{toast.message}</span>
           <button
             type="button"
             onClick={() => dismissToast(toast.id)}
             aria-label="Tutup notifikasi"
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg-primary)]"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       ))}
